@@ -47,7 +47,7 @@ function subscriptionCreatedTemplate({
       <li><strong>Plan:</strong> ${planName}</li>
       <li><strong>Amount:</strong> ${formatAmount(amount)}</li>
       <li><strong>Purchase date:</strong> ${formatDate(startDate)}</li>
-      <li><strong>Next renewal:</strong> ${formatDate(endDate)}</li>
+      <li><strong>Plan valid until:</strong> ${formatDate(endDate)}</li>
     </ul>
 
     <p>
@@ -72,7 +72,7 @@ Order details:
 - Plan: ${planName}
 - Amount: ${formatAmount(amount)} (${capitalize(paymentType)})
 - Purchase date: ${formatDate(startDate)}
-- Next renewal: ${formatDate(endDate)}
+- Plan valid until: ${formatDate(endDate)}
 
 Manage your subscription anytime here:
 ${process.env.FRONTEND_URL || 'https://yourapp.com'}

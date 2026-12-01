@@ -9,6 +9,12 @@ const { sendEmail } = require("../utils/SendMailer");
 const { createAndDeliverNotification } = require("../utils/notificationUtils")
 const { subscriptionCreatedTemplate } = require("../utils/subscriptionsEmailtemplate")
 const { recordMusicALaCarteEarning, recordEducatorALaCarteEarning, distributeSubscriptionRevenueRealtime } = require('../utils/royaltyEngine');
+const {
+  applyFreePlanPermissionsToUser,
+  deactivateSubUsersForParent,
+  getActiveCancellationState,
+  cancelUserSubscriptionAtPeriodEnd
+} = require('../utils/subscriptionLifecycle');
 
 const router = express.Router();
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
@@ -148,31 +154,11 @@ router.post('/create-checkout-ach-session', [
       );
 
       /* --------------------------------------------------
-         6️⃣ LINE ITEMS (FULL PRICE ONLY)
+         6️⃣ LINE ITEMS (ONE-TIME TERM PAYMENT — NO AUTO-RENEWAL)
       -------------------------------------------------- */
-      let mode = 'payment';
-      const lineItems = [];
-
-      if (plan.billing_cycle === 'monthly' || plan.billing_cycle === 'yearly') {
-        mode = 'subscription';
-
-        lineItems.push({
-          price_data: {
-            currency: 'usd',
-            product_data: {
-              name: plan.name,
-              description: plan.description || plan.name
-            },
-            unit_amount: Math.round(plan.price * 100),
-            recurring: {
-              interval:
-                plan.billing_cycle === 'monthly' ? 'month' : 'year'
-            }
-          },
-          quantity: 1
-        });
-      } else {
-        lineItems.push({
+      const mode = 'payment';
+      const lineItems = [
+        {
           price_data: {
             currency: 'usd',
             product_data: {
@@ -182,8 +168,8 @@ router.post('/create-checkout-ach-session', [
             unit_amount: Math.round(plan.price * 100)
           },
           quantity: 1
-        });
-      }
+        }
+      ];
 
       /* --------------------------------------------------
          7️⃣ STRIPE SESSION
@@ -204,13 +190,12 @@ router.post('/create-checkout-ach-session', [
         cancel_url: cancelUrl,
 
         billing_address_collection: 'auto',
-        payment_method_collection: 'always',
 
         metadata: {
           ...commonMetadata,
           coupon_code: couponCode || '',
           type: "subscription",
-          source: "subscription_checkout"   // 👈 ADD THIS
+          source: "subscription_checkout"
         },
 
         payment_method_options: {
@@ -222,28 +207,14 @@ router.post('/create-checkout-ach-session', [
           }
         },
 
-        ...(mode === 'subscription'
-          ? {
-            subscription_data: {
-              metadata: {
-                ...commonMetadata,
-                coupon_code: couponCode || '',
-                type: "subscription",
-                source: "subscription_checkout"
-              }
-            }
+        payment_intent_data: {
+          metadata: {
+            ...commonMetadata,
+            coupon_code: couponCode || '',
+            type: "subscription",
+            source: "subscription_checkout"
           }
-          : {
-            payment_intent_data: {
-              setup_future_usage: 'off_session',
-              metadata: {
-                ...commonMetadata,
-                coupon_code: couponCode || '',
-                type: "subscription",
-                source: "subscription_checkout"
-              }
-            }
-          })
+        }
       });
 
       return successResponse(
@@ -405,7 +376,7 @@ router.post('/create-cards-checkout-session', [
         console.warn('⚠️ Tax rate creation failed:', err.message);
       }
 
-      /* ---------------- LINE ITEMS ---------------- */
+      /* ---------------- LINE ITEMS (ONE-TIME TERM PAYMENT — NO AUTO-RENEWAL) ---------------- */
       const lineItems = [
         {
           price_data: {
@@ -414,11 +385,7 @@ router.post('/create-cards-checkout-session', [
               name: plan.name,
               description: plan.description || plan.name
             },
-            unit_amount: Math.round(plan.price * 100),
-            recurring: {
-              interval:
-                plan.billing_cycle === 'monthly' ? 'month' : 'year'
-            }
+            unit_amount: Math.round(plan.price * 100)
           },
           quantity: 1,
           ...(taxRate ? { tax_rates: [taxRate.id] } : {})
@@ -428,16 +395,15 @@ router.post('/create-cards-checkout-session', [
       /* ---------------- CHECKOUT SESSION ---------------- */
       const session = await stripe.checkout.sessions.create({
         customer: customerId,
-        mode: 'subscription',
+        mode: 'payment',
         payment_method_types: ['card'],
         line_items: lineItems,
 
-        // ✅ FIXED: metadata defined properly
         metadata: {
           ...commonMetadata,
           coupon_code: couponCode || '',
           type: "subscription",
-          source: "subscription_checkout"   // 👈 ADD THIS
+          source: "subscription_checkout"
         },
 
         discounts: stripeCouponId ? [{ coupon: stripeCouponId }] : [],
@@ -446,9 +412,8 @@ router.post('/create-cards-checkout-session', [
         cancel_url: cancelUrl,
 
         billing_address_collection: 'auto',
-        payment_method_collection: 'always',
 
-        subscription_data: {
+        payment_intent_data: {
           metadata: {
             ...commonMetadata,
             coupon_code: couponCode || '',
@@ -1130,120 +1095,22 @@ router.get('/verify-session/:sessionId', auth, async (req, res) => {
     }
 
     // 3. Activate subscription (this also creates subscription record)
+    let activationResult = null;
     try {
-      await activateUserSubscription(userId, planId, session, mysqlConnection);
+      activationResult = await activateUserSubscription(userId, planId, session, mysqlConnection);
 
-      // ==================================================
-      // 🔔 EMAIL + SYSTEM NOTIFICATION (FIRST TIME ONLY)
-      // ==================================================
-      try {
-        const [[user]] = await mysqlConnection.execute(
-          `SELECT first_name, email FROM users WHERE id = ?`,
-          [userId]
-        );
-
-        const [[plan]] = await mysqlConnection.execute(
-          `SELECT name FROM plans WHERE id = ?`,
-          [planId]
-        );
-        console.log(plan, "  at line 1147")
-
-        /* ---------- EMAIL ---------- */
-        let renewalDate = null;
-
-        if (stripeSubscriptionId) {
-          const subscription = await stripe.subscriptions.retrieve(
-            stripeSubscriptionId
-          );
-
-          renewalDate = subscription.current_period_end
-            ? new Date(subscription.current_period_end * 1000)
-            : null;
-        }
-
-        const emailData = subscriptionCreatedTemplate({
-          userName: user.first_name,
-          planName: plan?.name || 'Subscription',
-          startDate: new Date(),
-          endDate: renewalDate,
-          paymentType: 'stripe',
-          amount,
-          currency: currency.toUpperCase()
-        });
-
-        await sendEmail({
-          to: user.email,
-          subject: emailData.subject,
-          html: emailData.html,
-          text: emailData.text
-        });
-
-        /* ---------- SYSTEM NOTIFICATION ---------- */
-        await createAndDeliverNotification(
-          {
-            title: 'Subscription Activated',
-            body: 'Your subscription has been successfully activated.',
-            channel: 'inbox',
-            metadata: {
-              action: 'subscription_activated',
-              payment_transaction_id: paymentTransactionId,
-              stripe_session_id: session.id
-            },
-            target: {
-              type: 'custom',
-              user_ids: [userId]
-            }
-          },
-          userId,
-          mysqlConnection
-        );
-
-        console.log('🔔 Email & notification sent (first-time)');
-      } catch (err) {
-        console.warn('⚠️ Email/Notification failed (non-blocking):', err.message);
-      }
-
-      /* ======================================================
-   🔔     AUTO-CREATE DIOCESE FOR DIOCESAN PLAN
-      ====================================================== */
-
-      if (planId) {
-        const [[plan]] = await mysqlConnection.execute(
-          'SELECT slug FROM plans WHERE id = ?',
-          [planId]
-        );
-
-        if (plan?.slug === 'diocesan-admin') {
-          // Check if diocese already exists
-          const [[existing]] = await mysqlConnection.execute(
-            'SELECT id FROM dioceses WHERE diocesan_admin_id = ?',
-            [userId]
-          );
-
-          if (!existing) {
-            const [[userRow]] = await mysqlConnection.execute(
-              'SELECT first_name, last_name, email, phone FROM users WHERE id = ?',
-              [userId]
-            );
-
-            await mysqlConnection.execute(
-              `
-        INSERT INTO dioceses
-        (diocesan_admin_id, name, email, phone)
-        VALUES (?, ?, ?, ?)
-        `,
-              [
-                userId,
-                `${userRow.first_name} ${userRow.last_name}`.trim(),
-                userRow.email,
-                userRow.phone
-              ]
-            );
-
-            console.log('✅ Diocese created for diocesan admin:', userId);
-          }
-        }
-      }
+      await runPostActivationSideEffects({
+        mysqlConnection,
+        userId,
+        planId,
+        sessionId: session.id,
+        paymentTransactionId,
+        planStartDate: activationResult?.planStartDate || new Date(),
+        planEndDate: activationResult?.planEndDate || null,
+        stripeSubscriptionId,
+        amount,
+        currency
+      });
 
       console.log('✅ Subscription activated for user:', userId);
     } catch (err) {
@@ -1251,23 +1118,29 @@ router.get('/verify-session/:sessionId', auth, async (req, res) => {
     }
 
     // 4. Get the internal subscription ID that was created
-    if (stripeSubscriptionId) {
-      try {
-        const [[subRecord]] = await mysqlConnection.execute(
-          `SELECT id FROM subscriptions 
-           WHERE user_id = ? 
-           AND payment_id = ? 
-           ORDER BY created_at DESC LIMIT 1`,
-          [userId, stripeSubscriptionId]
-        );
+    const lookupPaymentId = stripeSubscriptionId || stripePaymentIntentId;
+    try {
+      const [[subRecord]] = lookupPaymentId
+        ? await mysqlConnection.execute(
+            `SELECT id FROM subscriptions 
+             WHERE user_id = ? 
+             AND payment_id = ? 
+             ORDER BY id DESC LIMIT 1`,
+            [userId, lookupPaymentId]
+          )
+        : await mysqlConnection.execute(
+            `SELECT id FROM subscriptions 
+             WHERE user_id = ? AND status = 'active'
+             ORDER BY id DESC LIMIT 1`,
+            [userId]
+          );
 
-        if (subRecord) {
-          internalSubscriptionId = subRecord.id;
-          console.log('✅ Found internal subscription ID:', internalSubscriptionId);
-        }
-      } catch (err) {
-        console.warn('⚠️ Could not fetch internal subscription ID:', err.message);
+      if (subRecord) {
+        internalSubscriptionId = subRecord.id;
+        console.log('✅ Found internal subscription ID:', internalSubscriptionId);
       }
+    } catch (err) {
+      console.warn('⚠️ Could not fetch internal subscription ID:', err.message);
     }
 
     // 5. Save payment method
@@ -1709,9 +1582,29 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
   if (!plans || plans.length === 0) throw new Error('Plan not found');
   const plan = plans[0];
 
+  // Check user's current plan so early renewal of the same active plan extends from existing plan_end_date
+  const [[existingUser]] = await mysqlConnection.execute(
+    `SELECT current_plan_id, plan_status, plan_start_date, plan_end_date
+     FROM users WHERE id = ? LIMIT 1`,
+    [userId]
+  );
+
+  const now = new Date();
+  const isSamePlanEarlyRenewal =
+    existingUser &&
+    existingUser.plan_status === 'active' &&
+    Number(existingUser.current_plan_id) === Number(planId) &&
+    existingUser.plan_end_date &&
+    new Date(existingUser.plan_end_date) > now;
+
   // Calculate subscription dates
-  const planStartDate = new Date();
-  let planEndDate = new Date(planStartDate);
+  const planStartDate = isSamePlanEarlyRenewal && existingUser.plan_start_date
+    ? new Date(existingUser.plan_start_date)
+    : now;
+  const baseEndDate = isSamePlanEarlyRenewal
+    ? new Date(existingUser.plan_end_date)
+    : new Date(now);
+  let planEndDate = new Date(baseEndDate);
 
   switch ((plan.billing_cycle || '').toLowerCase()) {
     case 'monthly':
@@ -1853,6 +1746,15 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
   // Insert or update subscription row
   // ----------------------------
   try {
+    // Supersede any previously active subscriptions for this user so stale rows
+    // don't trigger old expiry reminders or cancel checks
+    await mysqlConnection.execute(
+      `UPDATE subscriptions
+       SET status = 'expired', updated_at = NOW()
+       WHERE user_id = ? AND status = 'active'`,
+      [userId]
+    );
+
     // ensure metadata object
     const metadataObj = {
       created_from_session: sessionId,
@@ -1860,12 +1762,11 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
     };
 
     // columns: user_id, subscription_name, plan_id, payment_transaction_id, payment_id,
-    // payment_type, status, payment_status, start_date, end_date, metadata, created_at, updated_at
-    // placeholders: 11 ? then NOW(), NOW()
+    // payment_type, status, payment_status, start_date, end_date, cancel_at_period_end, canceled_at, metadata, created_at, updated_at
     await mysqlConnection.execute(
       `INSERT INTO subscriptions 
-         (user_id, subscription_name, plan_id, payment_transaction_id, payment_id, payment_type, status, payment_status, start_date, end_date, metadata, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+         (user_id, subscription_name, plan_id, payment_transaction_id, payment_id, payment_type, status, payment_status, start_date, end_date, cancel_at_period_end, canceled_at, metadata, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, NOW(), NOW())
        ON DUPLICATE KEY UPDATE
          subscription_name = VALUES(subscription_name),
          plan_id = VALUES(plan_id),
@@ -1876,6 +1777,8 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
          payment_status = VALUES(payment_status),
          start_date = VALUES(start_date),
          end_date = VALUES(end_date),
+         cancel_at_period_end = 0,
+         canceled_at = NULL,
          metadata = VALUES(metadata),
          updated_at = NOW()`,
       [
@@ -1920,13 +1823,23 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
     try {
       await mysqlConnection.execute(
         `INSERT INTO stripe_subscriptions 
-          (user_id, stripe_subscription_id, stripe_customer_id, status, created_at, updated_at)
-         VALUES (?, ?, ?, 'active', NOW(), NOW())
+          (user_id, stripe_subscription_id, stripe_customer_id, status, current_period_start, current_period_end, cancel_at_period_end, canceled_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?, FALSE, NULL, NOW(), NOW())
          ON DUPLICATE KEY UPDATE
            status = VALUES(status),
            stripe_customer_id = VALUES(stripe_customer_id),
+           current_period_start = VALUES(current_period_start),
+           current_period_end = VALUES(current_period_end),
+           cancel_at_period_end = FALSE,
+           canceled_at = NULL,
            updated_at = NOW()`,
-        [userId, stripeSubscriptionId, stripeCustomerId]
+        [
+          userId,
+          stripeSubscriptionId,
+          stripeCustomerId,
+          planStartDate.toISOString().slice(0, 19).replace('T', ' '),
+          planEndDate.toISOString().slice(0, 19).replace('T', ' ')
+        ]
       );
     } catch (err) {
       console.warn('⚠️ Could not upsert stripe_subscriptions mapping:', err.message);
@@ -1943,6 +1856,7 @@ async function activateUserSubscription(userId, planId, session, mysqlConnection
   }
 
   console.log(`✅ User ${userId} subscription activated (Plan ${planId})`);
+  return { planStartDate, planEndDate };
 }
 
 // ============================================
@@ -2133,14 +2047,15 @@ router.post("/webhook", express.raw({ type: "application/json" }), async (req, r
     switch (event.type) {
 
       // ============================================
-      // ✅ CHECKOUT COMPLETED (MAIN ENTRY)
+      // ✅ CHECKOUT COMPLETED / ASYNC ACH PAID (MAIN ENTRY)
       // ============================================
-      case "checkout.session.completed": {
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded": {
 
         const session = event.data.object;
 
         if (session.payment_status !== "paid") {
-          console.log("❌ Payment not completed");
+          console.log("⏳ Payment not yet settled (e.g. ACH processing):", session.id);
           break;
         }
 
@@ -2515,10 +2430,34 @@ router.post("/webhook", express.raw({ type: "application/json" }), async (req, r
       }
 
       // ============================================
-      // 💳 PAYMENT SUCCESS
+      // 💳 PAYMENT SUCCESS / FAILURE / REFUND
       // ============================================
       case "payment_intent.succeeded":
         await handlePaymentSucceeded(event.data.object, mysql);
+        break;
+
+      case "payment_intent.payment_failed":
+        await handlePaymentFailed(event.data.object, mysql);
+        break;
+
+      case "checkout.session.async_payment_failed":
+        await handleAsyncCheckoutFailed(event.data.object, mysql);
+        break;
+
+      case "charge.refunded":
+        await handleChargeRefunded(event.data.object, mysql);
+        break;
+
+      // ============================================
+      // 🧾 INVOICE PAID / FAILED (LEGACY RECURRING)
+      // ============================================
+      case "invoice.payment_succeeded":
+      case "invoice.paid":
+        await handleInvoicePaymentSucceeded(event.data.object, mysql);
+        break;
+
+      case "invoice.payment_failed":
+        await handleInvoicePaymentFailed(event.data.object, mysql);
         break;
 
       // ============================================
@@ -2556,12 +2495,171 @@ router.post("/webhook", express.raw({ type: "application/json" }), async (req, r
   }
 });
 
-async function handleCheckoutCompleted(session, mysqlConnection) {
-  if (session.payment_status === 'paid') {
-    const userId = parseInt(session.metadata.user_id);
-    const planId = parseInt(session.metadata.plan_id);
-    await activateUserSubscription(userId, planId, session, mysqlConnection);
+async function runPostActivationSideEffects({
+  mysqlConnection,
+  userId,
+  planId,
+  sessionId,
+  paymentTransactionId,
+  planStartDate,
+  planEndDate,
+  stripeSubscriptionId,
+  amount,
+  currency
+}) {
+  try {
+    const [[user]] = await mysqlConnection.execute(
+      `SELECT first_name, email FROM users WHERE id = ?`,
+      [userId]
+    );
+
+    const [[plan]] = await mysqlConnection.execute(
+      `SELECT name, slug FROM plans WHERE id = ?`,
+      [planId]
+    );
+
+    if (user) {
+      let endDate = planEndDate || null;
+      if (!endDate && stripeSubscriptionId) {
+        const subscription = await stripe.subscriptions.retrieve(stripeSubscriptionId);
+        endDate = subscription.current_period_end
+          ? new Date(subscription.current_period_end * 1000)
+          : null;
+      }
+
+      const emailData = subscriptionCreatedTemplate({
+        userName: user.first_name,
+        planName: plan?.name || 'Subscription',
+        startDate: planStartDate || new Date(),
+        endDate,
+        paymentType: 'stripe',
+        amount,
+        currency: (currency || 'usd').toUpperCase()
+      });
+
+      await sendEmail({
+        to: user.email,
+        subject: emailData.subject,
+        html: emailData.html,
+        text: emailData.text
+      });
+
+      await createAndDeliverNotification(
+        {
+          title: 'Subscription Activated',
+          body: 'Your subscription has been successfully activated.',
+          channel: 'inbox',
+          metadata: {
+            action: 'subscription_activated',
+            payment_transaction_id: paymentTransactionId,
+            stripe_session_id: sessionId
+          },
+          target: {
+            type: 'custom',
+            user_ids: [userId]
+          }
+        },
+        userId,
+        mysqlConnection
+      );
+
+      console.log('🔔 Email & notification sent (first-time)');
+    }
+
+    if (plan?.slug === 'diocesan-admin') {
+      const [[existing]] = await mysqlConnection.execute(
+        'SELECT id FROM dioceses WHERE diocesan_admin_id = ?',
+        [userId]
+      );
+
+      if (!existing) {
+        const [[userRow]] = await mysqlConnection.execute(
+          'SELECT first_name, last_name, email, phone FROM users WHERE id = ?',
+          [userId]
+        );
+
+        if (userRow) {
+          await mysqlConnection.execute(
+            `INSERT INTO dioceses (diocesan_admin_id, name, email, phone) VALUES (?, ?, ?, ?)`,
+            [
+              userId,
+              `${userRow.first_name} ${userRow.last_name}`.trim(),
+              userRow.email,
+              userRow.phone
+            ]
+          );
+          console.log('✅ Diocese created for diocesan admin:', userId);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ Post-activation side effects failed (non-blocking):', err.message);
   }
+}
+
+async function downgradeIfNoActiveSubscription(mysqlConnection, userId) {
+  const [[stillActive]] = await mysqlConnection.execute(
+    `SELECT id FROM subscriptions WHERE user_id = ? AND status = 'active' LIMIT 1`,
+    [userId]
+  );
+
+  if (!stillActive) {
+    await deactivateSubUsersForParent(mysqlConnection, userId);
+    await applyFreePlanPermissionsToUser(mysqlConnection, userId);
+  }
+}
+
+async function handleCheckoutCompleted(session, mysqlConnection) {
+  if (session.payment_status !== 'paid') return;
+
+  const userId = parseInt(session.metadata?.user_id, 10);
+  const planId = parseInt(session.metadata?.plan_id, 10);
+  if (!userId || !planId) {
+    console.warn('⚠️ checkout.session.completed missing user_id or plan_id metadata');
+    return;
+  }
+
+  // Idempotency guard against verify-session/:sessionId so we never double-activate
+  const [existingRows] = await mysqlConnection.execute(
+    `SELECT id, status FROM payment_transactions WHERE stripe_session_id = ? LIMIT 1`,
+    [session.id]
+  );
+
+  if (existingRows.length > 0 && existingRows[0].status === 'completed') {
+    console.log(`ℹ️ Session ${session.id} already processed, skipping webhook re-activation`);
+    return;
+  }
+
+  const amount = typeof session.amount_total === 'number' ? session.amount_total / 100 : 0;
+  const currency = session.currency || 'usd';
+  const stripeSubscriptionId = normId(session.subscription);
+
+  const paymentTransactionId = await upsertPaymentTransaction(mysqlConnection, session.id, {
+    userId,
+    planId,
+    stripeCustomerId: normId(session.customer),
+    amount,
+    currency,
+    status: 'completed',
+    stripePaymentIntentId: normId(session.payment_intent),
+    stripeSubscriptionId,
+    payment_method_types: session.payment_method_types || []
+  });
+
+  const activationResult = await activateUserSubscription(userId, planId, session, mysqlConnection);
+
+  await runPostActivationSideEffects({
+    mysqlConnection,
+    userId,
+    planId,
+    sessionId: session.id,
+    paymentTransactionId,
+    planStartDate: activationResult?.planStartDate || new Date(),
+    planEndDate: activationResult?.planEndDate || null,
+    stripeSubscriptionId,
+    amount,
+    currency
+  });
 }
 
 async function handlePaymentSucceeded(paymentIntent, mysqlConnection) {
@@ -2574,32 +2672,212 @@ async function handlePaymentSucceeded(paymentIntent, mysqlConnection) {
   );
 }
 
-async function handleSubscriptionUpdated(subscription, mysqlConnection) {
-  if (subscription.status === 'canceled' || subscription.status === 'unpaid') {
-    const [sub] = await mysqlConnection.execute(
-      'SELECT user_id FROM stripe_subscriptions WHERE stripe_subscription_id = ?',
-      [subscription.id]
+async function handlePaymentFailed(paymentIntent, mysqlConnection) {
+  const failureMessage = paymentIntent.last_payment_error?.message || 'Payment failed';
+  await mysqlConnection.execute(
+    `UPDATE payment_transactions
+     SET status = 'failed', failure_message = ?, updated_at = NOW()
+     WHERE stripe_payment_intent_id = ?
+        OR (stripe_customer_id = ? AND status = 'pending')`,
+    [failureMessage, paymentIntent.id, paymentIntent.customer || null]
+  );
+}
+
+async function handleAsyncCheckoutFailed(session, mysqlConnection) {
+  const userId = parseInt(session.metadata?.user_id, 10) || null;
+  const planId = parseInt(session.metadata?.plan_id, 10) || null;
+  const stripePaymentIntentId = normId(session.payment_intent);
+
+  await upsertPaymentTransaction(mysqlConnection, session.id, {
+    userId,
+    planId,
+    stripeCustomerId: normId(session.customer),
+    amount: typeof session.amount_total === 'number' ? session.amount_total / 100 : 0,
+    currency: session.currency || 'usd',
+    status: 'failed',
+    stripePaymentIntentId,
+    stripeSubscriptionId: normId(session.subscription),
+    payment_method_types: session.payment_method_types || []
+  });
+}
+
+async function handleChargeRefunded(charge, mysqlConnection) {
+  const paymentIntentId = normId(charge.payment_intent);
+  if (!paymentIntentId) return;
+
+  const isFullRefund =
+    typeof charge.amount === 'number' &&
+    typeof charge.amount_refunded === 'number' &&
+    charge.amount_refunded >= charge.amount;
+
+  const [txRows] = await mysqlConnection.execute(
+    `SELECT id, user_id, plan_id FROM payment_transactions WHERE stripe_payment_intent_id = ? LIMIT 1`,
+    [paymentIntentId]
+  );
+
+  if (isFullRefund) {
+    await mysqlConnection.execute(
+      `UPDATE payment_transactions
+       SET status = 'refunded', refunded_at = COALESCE(refunded_at, NOW()), updated_at = NOW()
+       WHERE stripe_payment_intent_id = ?`,
+      [paymentIntentId]
     );
-    if (sub.length > 0) {
-      await mysqlConnection.execute(
-        `UPDATE users SET plan_status = 'expired' WHERE id = ?`,
-        [sub[0].user_id]
+
+    if (txRows.length > 0 && txRows[0].plan_id && txRows[0].user_id) {
+      const userId = txRows[0].user_id;
+      const [cancelRes] = await mysqlConnection.execute(
+        `UPDATE subscriptions
+         SET status = 'canceled', cancel_at_period_end = 0, canceled_at = COALESCE(canceled_at, NOW()), updated_at = NOW()
+         WHERE user_id = ? AND (payment_id = ? OR payment_transaction_id = ?) AND status = 'active'`,
+        [userId, paymentIntentId, txRows[0].id]
       );
+      if (cancelRes.affectedRows > 0) {
+        await downgradeIfNoActiveSubscription(mysqlConnection, userId);
+      }
     }
   }
 }
 
-async function handleSubscriptionDeleted(subscription, mysqlConnection) {
-  const [sub] = await mysqlConnection.execute(
-    'SELECT user_id FROM stripe_subscriptions WHERE stripe_subscription_id = ?',
-    [subscription.id]
+async function handleInvoicePaymentSucceeded(invoice, mysqlConnection) {
+  const stripeSubId = normId(invoice.subscription);
+  if (!stripeSubId) return;
+
+  const periodEndUnix = invoice.lines?.data?.[0]?.period?.end;
+  const periodStartUnix = invoice.lines?.data?.[0]?.period?.start;
+  if (!periodEndUnix) return;
+
+  const periodEnd = new Date(periodEndUnix * 1000).toISOString().slice(0, 19).replace('T', ' ');
+  const periodStart = periodStartUnix
+    ? new Date(periodStartUnix * 1000).toISOString().slice(0, 19).replace('T', ' ')
+    : null;
+
+  await mysqlConnection.execute(
+    `UPDATE stripe_subscriptions
+     SET status = 'active',
+         current_period_start = COALESCE(?, current_period_start),
+         current_period_end = ?,
+         updated_at = NOW()
+     WHERE stripe_subscription_id = ?`,
+    [periodStart, periodEnd, stripeSubId]
   );
-  if (sub.length > 0) {
+
+  const [subRows] = await mysqlConnection.execute(
+    `SELECT user_id FROM stripe_subscriptions WHERE stripe_subscription_id = ? LIMIT 1`,
+    [stripeSubId]
+  );
+
+  if (subRows.length > 0) {
+    const userId = subRows[0].user_id;
     await mysqlConnection.execute(
-      `UPDATE users SET plan_status = 'expired', current_plan_id = NULL WHERE id = ?`,
-      [sub[0].user_id]
+      `UPDATE subscriptions
+       SET status = 'active', end_date = ?, updated_at = NOW()
+       WHERE user_id = ? AND payment_id = ? AND status = 'active'`,
+      [periodEnd, userId, stripeSubId]
+    );
+    await mysqlConnection.execute(
+      `UPDATE users
+       SET plan_status = 'active', plan_end_date = ?, updated_at = NOW()
+       WHERE id = ?`,
+      [periodEnd, userId]
     );
   }
+}
+
+async function handleInvoicePaymentFailed(invoice, mysqlConnection) {
+  const stripeSubId = normId(invoice.subscription);
+  if (!stripeSubId) return;
+
+  await mysqlConnection.execute(
+    `UPDATE stripe_subscriptions
+     SET status = 'past_due', updated_at = NOW()
+     WHERE stripe_subscription_id = ?`,
+    [stripeSubId]
+  );
+}
+
+async function handleSubscriptionUpdated(subscription, mysqlConnection) {
+  const cancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
+  const canceledAt = subscription.canceled_at
+    ? new Date(subscription.canceled_at * 1000).toISOString().slice(0, 19).replace('T', ' ')
+    : null;
+  const periodStart = subscription.current_period_start
+    ? new Date(subscription.current_period_start * 1000).toISOString().slice(0, 19).replace('T', ' ')
+    : null;
+  const periodEnd = subscription.current_period_end
+    ? new Date(subscription.current_period_end * 1000).toISOString().slice(0, 19).replace('T', ' ')
+    : null;
+
+  await mysqlConnection.execute(
+    `UPDATE stripe_subscriptions
+     SET status = ?,
+         cancel_at_period_end = ?,
+         canceled_at = ?,
+         current_period_start = COALESCE(?, current_period_start),
+         current_period_end = COALESCE(?, current_period_end),
+         updated_at = NOW()
+     WHERE stripe_subscription_id = ?`,
+    [subscription.status, cancelAtPeriodEnd, canceledAt, periodStart, periodEnd, subscription.id]
+  );
+
+  const [subRows] = await mysqlConnection.execute(
+    'SELECT user_id FROM stripe_subscriptions WHERE stripe_subscription_id = ? LIMIT 1',
+    [subscription.id]
+  );
+  if (subRows.length === 0) return;
+
+  const userId = subRows[0].user_id;
+
+  await mysqlConnection.execute(
+    `UPDATE subscriptions
+     SET cancel_at_period_end = ?,
+         canceled_at = ?,
+         end_date = COALESCE(?, end_date),
+         updated_at = NOW()
+     WHERE user_id = ? AND payment_id = ? AND status = 'active'`,
+    [cancelAtPeriodEnd ? 1 : 0, canceledAt, periodEnd, userId, subscription.id]
+  );
+
+  // Only downgrade if Stripe actually moved status to canceled or unpaid (not while active with cancel_at_period_end=true)
+  if (subscription.status === 'canceled' || subscription.status === 'unpaid') {
+    await mysqlConnection.execute(
+      `UPDATE subscriptions
+       SET status = 'canceled', updated_at = NOW()
+       WHERE user_id = ? AND payment_id = ? AND status = 'active'`,
+      [userId, subscription.id]
+    );
+    await downgradeIfNoActiveSubscription(mysqlConnection, userId);
+  }
+}
+
+async function handleSubscriptionDeleted(subscription, mysqlConnection) {
+  await mysqlConnection.execute(
+    `UPDATE stripe_subscriptions
+     SET status = 'canceled',
+         canceled_at = COALESCE(canceled_at, NOW()),
+         ended_at = NOW(),
+         updated_at = NOW()
+     WHERE stripe_subscription_id = ?`,
+    [subscription.id]
+  );
+
+  const [subRows] = await mysqlConnection.execute(
+    'SELECT user_id FROM stripe_subscriptions WHERE stripe_subscription_id = ? LIMIT 1',
+    [subscription.id]
+  );
+  if (subRows.length === 0) return;
+
+  const userId = subRows[0].user_id;
+
+  await mysqlConnection.execute(
+    `UPDATE subscriptions
+     SET status = 'canceled',
+         canceled_at = COALESCE(canceled_at, NOW()),
+         updated_at = NOW()
+     WHERE user_id = ? AND payment_id = ? AND status = 'active'`,
+    [userId, subscription.id]
+  );
+
+  await downgradeIfNoActiveSubscription(mysqlConnection, userId);
 }
 
 // ============================================
@@ -2772,6 +3050,8 @@ router.get('/subscription/status', auth, async (req, res) => {
     }
 
 
+    const cancelState = await getActiveCancellationState(mysqlConnection, userId);
+
     /* ======================================================
        6️⃣ BUILD RESPONSE
     ====================================================== */
@@ -2779,6 +3059,8 @@ router.get('/subscription/status', auth, async (req, res) => {
       hasSubscription, // ✅ now correct
 
       status: sub.plan_status || 'free',
+      cancelAtPeriodEnd: cancelState.cancelAtPeriodEnd,
+      canceledAt: cancelState.canceledAt,
 
       subscription: hasActiveStripe
         ? {
@@ -2786,7 +3068,8 @@ router.get('/subscription/status', auth, async (req, res) => {
           stripeSubscriptionId: sub.stripe_subscription_id,
           stripeCustomerId: sub.stripe_customer_id,
           status: sub.stripe_status,
-          cancelAtPeriodEnd: !!sub.cancel_at_period_end,
+          cancelAtPeriodEnd: cancelState.cancelAtPeriodEnd,
+          canceledAt: cancelState.canceledAt,
           createdAt: formatDate(sub.stripe_created_at),
           updatedAt: formatDate(sub.stripe_updated_at)
         }
@@ -2802,7 +3085,9 @@ router.get('/subscription/status', auth, async (req, res) => {
           billingCycle: sub.billing_cycle,
           startDate: formatDate(sub.plan_start_date),
           endDate: formatDate(sub.plan_end_date),
-          status: sub.plan_status
+          status: sub.plan_status,
+          cancelAtPeriodEnd: cancelState.cancelAtPeriodEnd,
+          canceledAt: cancelState.canceledAt
         }
         : {
           name: 'Free Plan',
@@ -2834,83 +3119,17 @@ router.post('/subscription/cancel', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const mysqlConnection = getMySQLConnection();
-    // Get subscription details
-    const [subscription] = await mysqlConnection.execute(
-      `SELECT stripe_subscription_id, user_id FROM stripe_subscriptions 
-       WHERE user_id = ? AND status = 'active'
-       ORDER BY created_at DESC LIMIT 1`,
-      [userId]
-    );
 
-    if (subscription.length === 0) {
-      return errorResponse(res, 'No active subscription found', 404);
+    const result = await cancelUserSubscriptionAtPeriodEnd({
+      mysqlConnection,
+      userId,
+      stripe
+    });
+
+    if (result.notFound) {
+      return errorResponse(res, result.reason || 'No active subscription found', 404);
     }
 
-    // Cancel subscription in Stripe
-    const canceled = await stripe.subscriptions.update(
-      subscription[0].stripe_subscription_id,
-      { cancel_at_period_end: true }
-    );
-
-    // Update subscription status in database
-    await mysqlConnection.execute(
-      `UPDATE stripe_subscriptions 
-       SET cancel_at_period_end = TRUE, updated_at = NOW()
-       WHERE stripe_subscription_id = ?`,
-      [subscription[0].stripe_subscription_id]
-    );
-
-    // Get user's current plan to check for sub-user limits
-    const [userPlans] = await mysqlConnection.execute(
-      `SELECT u.id, u.current_plan_id, p.id as plan_id
-       FROM users u
-       LEFT JOIN plans p ON u.current_plan_id = p.id
-       WHERE u.id = ?`,
-      [userId]
-    );
-
-    let deactivatedSubUsers = 0;
-
-    // If user has a plan with sub-user feature, deactivate all sub-users
-    if (userPlans.length > 0 && userPlans[0].plan_id) {
-      const planId = userPlans[0].plan_id;
-
-      // Check if plan has sub-user feature
-      const [subUserFeature] = await mysqlConnection.execute(
-        `SELECT pf.id, pf.custom_value
-         FROM plan_features pf
-         JOIN features f ON pf.feature_id = f.id
-         WHERE pf.plan_id = ? AND f.slug = 'sub-users'`,
-        [planId]
-      );
-
-      // If plan has sub-user limit, deactivate all sub-users
-      if (subUserFeature.length > 0) {
-        const [deactivateResult] = await mysqlConnection.execute(
-          `UPDATE users 
-           SET is_active = FALSE, updated_at = NOW()
-           WHERE parent_user_id = ? AND user_type = 'sub_user'`,
-          [userId]
-        );
-
-        deactivatedSubUsers = deactivateResult.affectedRows;
-        console.log(`✅ Deactivated ${deactivatedSubUsers} sub-users for parent user ${userId}`);
-      }
-    }
-
-    // Update user plan status and permissions after cancellation
-    await mysqlConnection.execute(
-      `UPDATE users 
-       SET plan_status = 'cancelled',
-           plan_permissions = NULL,
-           custom_permissions = NULL,
-           active_sub_users_count = 0,
-           updated_at = NOW()
-       WHERE id = ?`,
-      [userId]
-    );
-
-    // Get updated user data
     const [users] = await mysqlConnection.execute(
       `SELECT id, first_name, last_name, email, plan_status, current_plan_id, 
               plan_start_date, plan_end_date, plan_permissions, max_sub_users, active_sub_users_count
@@ -2919,8 +3138,6 @@ router.post('/subscription/cancel', auth, async (req, res) => {
     );
 
     const user = users.length > 0 ? users[0] : null;
-
-    // Parse permissions if available
     if (user && user.plan_permissions) {
       try {
         user.plan_permissions = JSON.parse(user.plan_permissions);
@@ -2931,10 +3148,11 @@ router.post('/subscription/cancel', auth, async (req, res) => {
 
     successResponse(res, {
       subscription: {
-        stripeSubscriptionId: canceled.id,
-        status: canceled.status,
-        cancelAtPeriodEnd: canceled.cancel_at_period_end,
-        canceledAt: new Date().toISOString()
+        stripeSubscriptionId: result.stripeSubscriptionId || null,
+        status: 'active',
+        cancelAtPeriodEnd: true,
+        canceledAt: result.canceledAt,
+        effectiveEndDate: result.effectiveEndDate
       },
       user: user ? {
         id: user.id,
@@ -2948,9 +3166,9 @@ router.post('/subscription/cancel', auth, async (req, res) => {
         activeSubUsersCount: user.active_sub_users_count,
         permissions: user.plan_permissions
       } : null,
-      subUsersDeactivated: deactivatedSubUsers,
-      message: `Subscription will be canceled at the end of the billing period. Your plan permissions have been revoked.${deactivatedSubUsers > 0 ? ` ${deactivatedSubUsers} sub-user(s) have been deactivated.` : ''}`
-    }, 'Subscription canceled successfully');
+      alreadyCancelled: result.alreadyCancelled,
+      message: 'Subscription scheduled for cancellation. You will retain full access until the end of your current billing period.'
+    }, 'Subscription scheduled for cancellation at period end');
   } catch (error) {
     console.error('❌ Subscription cancellation error:', error.message);
     errorResponse(res, 'Failed to cancel subscription', 500);

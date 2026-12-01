@@ -3,6 +3,10 @@ const { getMySQLConnection } = require("../config/mysql");
 const { sendEmail } = require("./SendMailer");
 const { createAndDeliverNotification } = require("./notificationUtils");
 const {
+    applyFreePlanPermissionsToUser,
+    deactivateSubUsersForParent
+} = require("./subscriptionLifecycle");
+const {
     subscriptionExpiringSoonTemplate,
     subscriptionExpiredTemplate
 } = require("./subscriptionsEmailtemplate");
@@ -48,6 +52,7 @@ const sendExpiryReminders = async (mysql, { reminderType, daysRemaining, windowS
          LEFT JOIN users u ON s.user_id = u.id
          LEFT JOIN plans p ON s.plan_id = p.id
          WHERE s.status = 'active'
+           AND COALESCE(s.cancel_at_period_end, 0) = 0
            AND s.end_date IS NOT NULL
            AND s.end_date BETWEEN DATE_ADD(NOW(), INTERVAL ? DAY) AND DATE_ADD(NOW(), INTERVAL ? DAY)`,
         [windowStartDays, windowEndDays]
@@ -131,16 +136,13 @@ const sendExpiryReminders = async (mysql, { reminderType, daysRemaining, windowS
    admin-expire routes in routes/subscriptions.js.
 ============================================================ */
 const processExpiredSubscriptions = async (mysql) => {
-    // Lazily require here (not at top) to avoid a require cycle,
-    // since routes/subscriptions.js also requires config/mysql.
-    const subscriptionsRouter = require("../routes/subscriptions");
-    const applyFreePlanPermissionsToUser = subscriptionsRouter.applyFreePlanPermissionsToUser;
-
     const [expiredSubs] = await mysql.execute(
         `SELECT
             s.id            AS subscription_id,
             s.user_id,
             s.end_date,
+            s.cancel_at_period_end,
+            s.payment_id,
             p.name          AS plan_name,
             u.first_name,
             u.email
@@ -161,11 +163,22 @@ const processExpiredSubscriptions = async (mysql) => {
 
     for (const sub of expiredSubs) {
         try {
-            // Mark this specific subscription row expired
+            const finalStatus = sub.cancel_at_period_end ? 'canceled' : 'expired';
+
+            // Mark this specific subscription row expired or canceled
             await mysql.execute(
-                `UPDATE subscriptions SET status = 'expired', updated_at = NOW() WHERE id = ?`,
-                [sub.subscription_id]
+                `UPDATE subscriptions SET status = ?, updated_at = NOW() WHERE id = ?`,
+                [finalStatus, sub.subscription_id]
             );
+
+            if (sub.payment_id && String(sub.payment_id).startsWith('sub_')) {
+                await mysql.execute(
+                    `UPDATE stripe_subscriptions
+                     SET status = 'canceled', ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
+                     WHERE stripe_subscription_id = ? AND status IN ('active', 'trialing')`,
+                    [sub.payment_id]
+                );
+            }
 
             // Only downgrade the user if they have no OTHER still-active
             // subscription (mirrors the safeguard already used in the
@@ -176,6 +189,7 @@ const processExpiredSubscriptions = async (mysql) => {
             );
 
             if (!stillActive) {
+                await deactivateSubUsersForParent(mysql, sub.user_id);
                 await applyFreePlanPermissionsToUser(mysql, sub.user_id);
             }
 

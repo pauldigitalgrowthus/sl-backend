@@ -8,6 +8,11 @@ const { avatarUpload, deleteFileFromS3 } = require('../config/s3');
 const { sendOTPEmail, sendRegistrationEmail } = require('../utils/SendMailer');
 const { sendEmail } = require('../utils/SendMailer');
 const { createAndDeliverNotification } = require('../utils/notificationUtils')
+const {
+  applyFreePlanPermissionsToUser,
+  deactivateSubUsersForParent,
+  getActiveCancellationState
+} = require('../utils/subscriptionLifecycle');
 const router = express.Router();
 
 // =============================================================
@@ -1604,7 +1609,7 @@ router.get('/getDetails', auth, async (req, res) => {
          1️⃣ Get active subscription record
       ----------------------------------------- */
       const [[activeSub]] = await mysqlConnection.execute(
-        `SELECT id 
+        `SELECT id, cancel_at_period_end, payment_id
      FROM subscriptions
      WHERE user_id = ?
      AND status = 'active'
@@ -1617,38 +1622,37 @@ router.get('/getDetails', auth, async (req, res) => {
          2️⃣ Expire subscription history
       ----------------------------------------- */
       if (activeSub) {
+        const finalStatus = activeSub.cancel_at_period_end ? 'canceled' : 'expired';
         await mysqlConnection.execute(
           `UPDATE subscriptions
        SET 
-         status = 'expired',
+         status = ?,
          updated_at = NOW()
        WHERE id = ?`,
-          [activeSub.id]
+          [finalStatus, activeSub.id]
         );
 
-        console.log(`✅ Subscription ${activeSub.id} marked as expired`);
+        if (activeSub.payment_id && String(activeSub.payment_id).startsWith('sub_')) {
+          await mysqlConnection.execute(
+            `UPDATE stripe_subscriptions
+             SET status = 'canceled', ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
+             WHERE stripe_subscription_id = ? AND status IN ('active', 'trialing')`,
+            [activeSub.payment_id]
+          );
+        }
+
+        console.log(`✅ Subscription ${activeSub.id} marked as ${finalStatus}`);
       }
 
       /* -----------------------------------------
-         3️⃣ Update users table
+         3️⃣ Deactivate sub-users & apply FREE plan permissions
       ----------------------------------------- */
-      await mysqlConnection.execute(
-        `UPDATE users
-     SET 
-       plan_status = 'expired',
-       role = 'free_user',
-       updated_at = NOW()
-     WHERE id = ?`,
-        [user.id]
-      );
+      await deactivateSubUsersForParent(mysqlConnection, user.id);
+      const freePermissions = await applyFreePlanPermissionsToUser(mysqlConnection, user.id);
 
       user.plan_status = 'expired';
       user.role = 'free_user';
-
-      /* -----------------------------------------
-         4️⃣ Apply FREE plan permissions
-      ----------------------------------------- */
-      // await applyFreePlanPermissionsToUser(mysqlConnection, user.id);
+      user.plan_permissions = JSON.stringify(freePermissions);
 
       planUpdated = true;
 
@@ -1666,7 +1670,10 @@ router.get('/getDetails', auth, async (req, res) => {
 
     // Fetch plan details if user has an active plan
     let currentPlan = null;
+    let cancelState = { cancelAtPeriodEnd: false, canceledAt: null };
     if (user.current_plan_id && user.plan_status === 'active') {
+      cancelState = await getActiveCancellationState(mysqlConnection, user.id);
+
       const [plans] = await mysqlConnection.execute(
         `SELECT id, name, slug, price, billing_cycle
          FROM plans
@@ -1704,11 +1711,16 @@ router.get('/getDetails', auth, async (req, res) => {
 
         currentPlan = {
           ...plans[0],
+          cancel_at_period_end: cancelState.cancelAtPeriodEnd,
+          canceled_at: cancelState.canceledAt,
           features: featuresByCategory,
           totalFeatures: planFeatures.length
         };
       }
     }
+
+    user.cancel_at_period_end = cancelState.cancelAtPeriodEnd;
+    user.canceled_at = cancelState.canceledAt;
 
     // Update last active timestamp
     await mysqlConnection.execute(
