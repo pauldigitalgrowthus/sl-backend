@@ -69,18 +69,133 @@ jobs:
   deploy:
     name: Deploy Container to EC2 Server
     needs: build-and-push
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/uat')
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/uat')
     runs-on: ubuntu-latest
     environment:
       name: ${{ github.ref == 'refs/heads/main' && 'production' || 'uat' }}
 
     steps:
-      - name: 🚀 Deployment Notice
+      - name: 🚀 Deploy Backend with Isolated Environment Secrets
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          S_PORT: ${{ secrets.PORT }}
+          S_NODE_ENV: ${{ secrets.NODE_ENV }}
+          S_JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          S_JWT_EXPIRES_IN: ${{ secrets.JWT_EXPIRES_IN }}
+          S_MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+          S_MYSQL_PORT: ${{ secrets.MYSQL_PORT }}
+          S_MYSQL_DATABASE: ${{ secrets.MYSQL_DATABASE }}
+          S_MYSQL_USER: ${{ secrets.MYSQL_USER }}
+          S_MYSQL_PASSWORD: ${{ secrets.MYSQL_PASSWORD }}
+          S_S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
+          S_AWS_REGION: ${{ secrets.AWS_REGION }}
+          S_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          S_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          S_MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          S_MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          S_MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          S_STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          S_STRIPE_PUBLISHABLE_KEY: ${{ secrets.STRIPE_PUBLISHABLE_KEY }}
+          S_STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          S_FRONTEND_URL: ${{ secrets.FRONTEND_URL }}
+          S_REVIEW_BOARD_EMAILS: ${{ secrets.REVIEW_BOARD_EMAILS }}
+          S_REVIEW_BOARD_CC_EMAIL: ${{ secrets.REVIEW_BOARD_CC_EMAIL }}
+          S_MUSIC_STEP_2_TO_EMAILS: ${{ secrets.MUSIC_STEP_2_TO_EMAILS }}
+          S_MUSIC_STEP_2_CC_EMAILS: ${{ secrets.MUSIC_STEP_2_CC_EMAILS }}
+          S_MUSIC_STEP_3_CC_EMAILS: ${{ secrets.MUSIC_STEP_3_CC_EMAILS }}
+          S_MUSIC_STEP_3_BCC_EMAILS: ${{ secrets.MUSIC_STEP_3_BCC_EMAILS }}
+          S_MUSIC_STEP_4_CC_EMAILS: ${{ secrets.MUSIC_STEP_4_CC_EMAILS }}
+          S_MUSIC_STEP_4_BCC_EMAILS: ${{ secrets.MUSIC_STEP_4_BCC_EMAILS }}
+          S_MUSIC_STEP_5_BCC_EMAILS: ${{ secrets.MUSIC_STEP_5_BCC_EMAILS }}
+          S_COMPOSER_APPLICATION_EXTRA_EMAILS: ${{ secrets.COMPOSER_APPLICATION_EXTRA_EMAILS }}
+          S_SUPPORT_EMAIL_RECIPIENTS: ${{ secrets.SUPPORT_EMAIL_RECIPIENTS }}
+          S_RECAPTCHA_SECRET_KEY: ${{ secrets.RECAPTCHA_SECRET_KEY }}
+          S_SUBSCRIPTION_CRON_TIME: ${{ secrets.SUBSCRIPTION_CRON_TIME }}
+          S_SUBSCRIPTION_CRON_TZ: ${{ secrets.SUBSCRIPTION_CRON_TZ }}
+          S_ACTIVE_CAMPAIGN_URL: ${{ secrets.ACTIVE_CAMPAIGN_URL }}
+          S_ACTIVE_CAMPAIGN_API_KEY: ${{ secrets.ACTIVE_CAMPAIGN_API_KEY }}
+          S_QB_CLIENT_ID: ${{ secrets.QB_CLIENT_ID }}
+          S_QB_CLIENT_SECRET: ${{ secrets.QB_CLIENT_SECRET }}
+          S_QB_REDIRECT_URI: ${{ secrets.QB_REDIRECT_URI }}
+          S_QB_ENV: ${{ secrets.QB_ENV }}
         run: |
-          echo "=========================================================="
-          echo "Image successfully pushed to GitHub Container Registry!"
-          echo "Target Server: 3.144.70.62"
-          echo "Environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'uat' }}"
-          echo "RDS Database: ${{ github.ref == 'refs/heads/main' && 'sl_music_prod' || 'sl_music_uat' }}"
-          echo "S3 Bucket: sl-music-publication (Ohio us-east-2)"
-          echo "=========================================================="
+          set -e
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            IMAGE="ghcr.io/${REPO_LOWER}:production-latest"
+            CONTAINER="sl-backend-prod"
+            HOST_PORT="5000"
+            NETWORK="sl-prod_sl-prod-network"
+            VOLUME="ubuntu_backend-prod-thumbnails"
+          else
+            IMAGE="ghcr.io/${REPO_LOWER}:uat-latest"
+            CONTAINER="sl-backend-uat"
+            HOST_PORT="5001"
+            NETWORK="sl-uat_sl-uat-network"
+            VOLUME="ubuntu_backend-uat-thumbnails"
+          fi
+
+          : > /tmp/deploy.env
+          add_env() { [ -n "$2" ] && printf '%s=%s\n' "$1" "$2" >> /tmp/deploy.env; }
+          add_env PORT "$S_PORT"
+          add_env NODE_ENV "$S_NODE_ENV"
+          add_env JWT_SECRET "$S_JWT_SECRET"
+          add_env JWT_EXPIRES_IN "$S_JWT_EXPIRES_IN"
+          add_env MYSQL_HOST "$S_MYSQL_HOST"
+          add_env MYSQL_PORT "$S_MYSQL_PORT"
+          add_env MYSQL_DATABASE "$S_MYSQL_DATABASE"
+          add_env MYSQL_USER "$S_MYSQL_USER"
+          add_env MYSQL_PASSWORD "$S_MYSQL_PASSWORD"
+          add_env S3_BUCKET_NAME "$S_S3_BUCKET_NAME"
+          add_env AWS_REGION "$S_AWS_REGION"
+          add_env AWS_ACCESS_KEY_ID "$S_AWS_ACCESS_KEY_ID"
+          add_env AWS_SECRET_ACCESS_KEY "$S_AWS_SECRET_ACCESS_KEY"
+          add_env MAIL_USERNAME "$S_MAIL_USERNAME"
+          add_env MAIL_PASSWORD "$S_MAIL_PASSWORD"
+          add_env MAIL_FROM "$S_MAIL_FROM"
+          add_env STRIPE_SECRET_KEY "$S_STRIPE_SECRET_KEY"
+          add_env STRIPE_PUBLISHABLE_KEY "$S_STRIPE_PUBLISHABLE_KEY"
+          add_env STRIPE_WEBHOOK_SECRET "$S_STRIPE_WEBHOOK_SECRET"
+          add_env FRONTEND_URL "$S_FRONTEND_URL"
+          add_env REVIEW_BOARD_EMAILS "$S_REVIEW_BOARD_EMAILS"
+          add_env REVIEW_BOARD_CC_EMAIL "$S_REVIEW_BOARD_CC_EMAIL"
+          add_env MUSIC_STEP_2_TO_EMAILS "$S_MUSIC_STEP_2_TO_EMAILS"
+          add_env MUSIC_STEP_2_CC_EMAILS "$S_MUSIC_STEP_2_CC_EMAILS"
+          add_env MUSIC_STEP_3_CC_EMAILS "$S_MUSIC_STEP_3_CC_EMAILS"
+          add_env MUSIC_STEP_3_BCC_EMAILS "$S_MUSIC_STEP_3_BCC_EMAILS"
+          add_env MUSIC_STEP_4_CC_EMAILS "$S_MUSIC_STEP_4_CC_EMAILS"
+          add_env MUSIC_STEP_4_BCC_EMAILS "$S_MUSIC_STEP_4_BCC_EMAILS"
+          add_env MUSIC_STEP_5_BCC_EMAILS "$S_MUSIC_STEP_5_BCC_EMAILS"
+          add_env COMPOSER_APPLICATION_EXTRA_EMAILS "$S_COMPOSER_APPLICATION_EXTRA_EMAILS"
+          add_env SUPPORT_EMAIL_RECIPIENTS "$S_SUPPORT_EMAIL_RECIPIENTS"
+          add_env RECAPTCHA_SECRET_KEY "$S_RECAPTCHA_SECRET_KEY"
+          add_env SUBSCRIPTION_CRON_TIME "$S_SUBSCRIPTION_CRON_TIME"
+          add_env SUBSCRIPTION_CRON_TZ "$S_SUBSCRIPTION_CRON_TZ"
+          add_env ACTIVE_CAMPAIGN_URL "$S_ACTIVE_CAMPAIGN_URL"
+          add_env ACTIVE_CAMPAIGN_API_KEY "$S_ACTIVE_CAMPAIGN_API_KEY"
+          add_env QB_CLIENT_ID "$S_QB_CLIENT_ID"
+          add_env QB_CLIENT_SECRET "$S_QB_CLIENT_SECRET"
+          add_env QB_REDIRECT_URI "$S_QB_REDIRECT_URI"
+          add_env QB_ENV "$S_QB_ENV"
+
+          printf '%s\n' "$EC2_SSH_KEY" > /tmp/ec2.pem
+          chmod 600 /tmp/ec2.pem
+
+          ssh -i /tmp/ec2.pem -o StrictHostKeyChecking=no "${EC2_USER}@${EC2_HOST}" \
+            "cat > /tmp/${CONTAINER}.env && \
+             docker network create ${NETWORK} 2>/dev/null || true && \
+             docker pull ${IMAGE} && \
+             docker rm -f ${CONTAINER} 2>/dev/null || true && \
+             docker run -d --name ${CONTAINER} --restart always \
+               --network ${NETWORK} \
+               -p 127.0.0.1:${HOST_PORT}:5000 \
+               -v ${VOLUME}:/app/thumbnails \
+               --env-file /tmp/${CONTAINER}.env \
+               ${IMAGE} && \
+             rm -f /tmp/${CONTAINER}.env && \
+             docker image prune -f >/dev/null" < /tmp/deploy.env
+
+          rm -f /tmp/deploy.env /tmp/ec2.pem
+          echo "✅ Deployed ${CONTAINER} with zero env files left on EC2!"
