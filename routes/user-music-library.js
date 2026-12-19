@@ -15,6 +15,45 @@ function parseJsonSafe(value, fallback) {
   try { return JSON.parse(value); } catch (_) { return fallback; }
 }
 
+// Verify saved Stripe customer exists in the active Stripe account; recreate if missing/deleted
+async function getOrCreateMusicStripeCustomer(mysql, userId, email, metadata) {
+  let stripeCustomerId = null;
+
+  const [existingCustomer] = await mysql.execute(
+    `SELECT stripe_customer_id FROM payment_customers WHERE user_id = ? LIMIT 1`,
+    [userId]
+  );
+
+  if (existingCustomer.length && existingCustomer[0].stripe_customer_id) {
+    try {
+      const retrieved = await stripe.customers.retrieve(existingCustomer[0].stripe_customer_id);
+      if (retrieved && !retrieved.deleted) {
+        stripeCustomerId = retrieved.id;
+      }
+    } catch (_) {
+      stripeCustomerId = null;
+    }
+  }
+
+  if (!stripeCustomerId) {
+    const customer = await stripe.customers.create({
+      email,
+      metadata
+    });
+
+    stripeCustomerId = customer.id;
+
+    await mysql.execute(
+      `INSERT INTO payment_customers (user_id, stripe_customer_id, email)
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE stripe_customer_id = VALUES(stripe_customer_id)`,
+      [userId, stripeCustomerId, email]
+    );
+  }
+
+  return stripeCustomerId;
+}
+
 router.get("/check", async (req, res) => {
   try {
     const mysqlConnection = getMySQLConnection();
@@ -2439,41 +2478,18 @@ router.post("/create-ach-checkout-session", auth, async (req, res) => {
     /* ===============================
        STRIPE CUSTOMER
     =============================== */
-    let stripeCustomerId = null;
-
-    const [existingCustomer] = await mysql.execute(
-      `SELECT stripe_customer_id 
-         FROM payment_customers 
-         WHERE user_id=? LIMIT 1`,
-      [userId]
+    const stripeCustomerId = await getOrCreateMusicStripeCustomer(
+      mysql,
+      userId,
+      req.user.email,
+      {
+        user_id: userId.toString(),
+        purchase_type: "music",
+        payment_mode: "ach",
+        type: "music",
+        source: "music_checkout"
+      }
     );
-
-    if (existingCustomer.length) {
-      stripeCustomerId = existingCustomer[0].stripe_customer_id;
-    }
-
-    if (!stripeCustomerId) {
-      const customer = await stripe.customers.create({
-        email: req.user.email,
-        metadata: {
-          user_id: userId.toString(),
-          purchase_type: "music",
-          payment_mode: "ach",
-          type: "music",
-          source: "music_checkout"
-        }
-      });
-
-      stripeCustomerId = customer.id;
-
-      await mysql.execute(
-        `INSERT INTO payment_customers
-          (user_id, stripe_customer_id, email)
-          VALUES (?, ?, ?)
-          ON DUPLICATE KEY UPDATE stripe_customer_id=VALUES(stripe_customer_id)`,
-        [userId, stripeCustomerId, req.user.email]
-      );
-    }
 
     /* ===============================
        PRODUCTS JSON
@@ -2714,32 +2730,12 @@ router.post("/create-card-checkout-session", auth, async (req, res) => {
        STRIPE CUSTOMER
     =============================== */
 
-    let stripeCustomerId = null;
-
-    const [customer] = await mysql.execute(
-      `SELECT stripe_customer_id FROM payment_customers WHERE user_id=? LIMIT 1`,
-      [userId]
+    const stripeCustomerId = await getOrCreateMusicStripeCustomer(
+      mysql,
+      userId,
+      req.user.email,
+      { user_id: userId.toString() }
     );
-
-    if (customer.length) {
-      stripeCustomerId = customer[0].stripe_customer_id;
-    }
-
-    if (!stripeCustomerId) {
-      const c = await stripe.customers.create({
-        email: req.user.email,
-        metadata: { user_id: userId.toString() }
-      });
-
-      stripeCustomerId = c.id;
-
-      await mysql.execute(
-        `INSERT INTO payment_customers(user_id,stripe_customer_id,email)
-         VALUES(?,?,?)
-         ON DUPLICATE KEY UPDATE stripe_customer_id=VALUES(stripe_customer_id)`,
-        [userId, stripeCustomerId, req.user.email]
-      );
-    }
 
     /* ===============================
        PRODUCTS
