@@ -59,7 +59,7 @@ router.post('/create-checkout-ach-session', [
   validate,
   async (req, res) => {
     try {
-      const { planId, successUrl, cancelUrl, couponCode } = req.body;
+      const { planId, successUrl, cancelUrl, couponCode, marketingOptIn } = req.body;
       const userId = req.user.id;
       const mysqlConnection = getMySQLConnection();
 
@@ -92,7 +92,8 @@ router.post('/create-checkout-ach-session', [
         user_id: userId.toString(),
         plan_id: planId.toString(),
         plan_name: plan.name,
-        billing_cycle: plan.billing_cycle
+        billing_cycle: plan.billing_cycle,
+        marketing_opt_in: marketingOptIn === true ? 'true' : 'false'
       };
 
       /* --------------------------------------------------
@@ -250,7 +251,7 @@ router.post('/create-cards-checkout-session', [
   validate,
   async (req, res) => {
     try {
-      const { planId, successUrl, cancelUrl, couponCode } = req.body;
+      const { planId, successUrl, cancelUrl, couponCode, marketingOptIn } = req.body;
       const userId = req.user.id;
       const mysqlConnection = getMySQLConnection();
 
@@ -277,7 +278,8 @@ router.post('/create-cards-checkout-session', [
         user_id: userId.toString(),
         plan_id: planId.toString(),
         plan_name: plan.name,
-        billing_cycle: plan.billing_cycle
+        billing_cycle: plan.billing_cycle,
+        marketing_opt_in: marketingOptIn === true ? 'true' : 'false'
       };
 
       /* ---------------- COUPON (DB VALIDATION) ---------------- */
@@ -2424,6 +2426,67 @@ router.post("/webhook", express.raw({ type: "application/json" }), async (req, r
 
         } else {
           console.log("⚠️ Unknown checkout type");
+        }
+
+        // ============================================
+        // 📧 ACTIVECAMPAIGN FORM 4 (CHECKOUT OPT-IN)
+        // ============================================
+        if (metadata.marketing_opt_in === "true") {
+          try {
+            let customerEmail =
+              session.customer_details?.email || session.customer_email || "";
+            let firstName = "";
+            let lastName = "";
+
+            if (metadata.user_id) {
+              const [[optInUser]] = await mysql.execute(
+                "SELECT email, first_name, last_name FROM users WHERE id = ? LIMIT 1",
+                [Number(metadata.user_id)]
+              );
+              if (optInUser) {
+                customerEmail = customerEmail || optInUser.email || "";
+                firstName = optInUser.first_name || "";
+                lastName = optInUser.last_name || "";
+              }
+            }
+
+            if (customerEmail) {
+              const formBody = new URLSearchParams({
+                u: "4",
+                f: "4",
+                s: "",
+                c: "0",
+                m: "0",
+                act: "sub",
+                v: "2",
+                email: customerEmail,
+              });
+              if (firstName) formBody.append("firstname", firstName);
+              if (lastName) formBody.append("lastname", lastName);
+
+              const acRes = await fetch(
+                "https://simplyliturgical.activehosted.com/proc.php",
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                  },
+                  body: formBody.toString(),
+                }
+              );
+              console.log(
+                "📧 ActiveCampaign Form 4 opt-in submitted:",
+                customerEmail,
+                "status:",
+                acRes.status
+              );
+            }
+          } catch (acError) {
+            console.error(
+              "⚠️ ActiveCampaign Form 4 opt-in failed (non-blocking):",
+              acError.message
+            );
+          }
         }
 
         break;
