@@ -36,6 +36,8 @@ function subscriptionCreatedTemplate({
   const capitalize = (s = '') =>
     s.charAt(0).toUpperCase() + s.slice(1);
 
+  const supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org';
+
   const html = `
   <div style="font-family: Arial, Helvetica, sans-serif; font-size:14px; line-height:1.6; color:#222;">
     <p>Hi ${userName},</p>
@@ -56,7 +58,7 @@ function subscriptionCreatedTemplate({
     </p>
 
     <p>
-      If you need help, contact <a href="mailto:${process.env.SUPPORT_MAIL}">${process.env.SUPPORT_MAIL }</a>. We are so happy that you have joined us in the service of the Church.
+      If you need help, contact <a href="mailto:${supportEmail}">${supportEmail}</a>. We are so happy that you have joined us in the service of the Church.
     </p>
 
     <p>God bless,<br/>— Simply Liturgical Team</p>
@@ -77,7 +79,7 @@ Order details:
 Manage your subscription anytime here:
 ${process.env.FRONTEND_URL || 'https://yourapp.com'}
 
-If you need help, contact ${process.env.SUPPORT_MAIL}. We are so happy that you have joined us in the service of the Church.
+If you need help, contact ${supportEmail}. We are so happy that you have joined us in the service of the Church.
 
 God bless,
 — Simply Liturgical Team
@@ -96,7 +98,7 @@ function subscriptionCancelledTemplate({
   cancellationEffectiveDate = new Date(),
   decisionNotes = 'No reason provided',
   manageSubscriptionLink = `${process.env.FRONTEND_URL}/subscription`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) =>
     new Date(d).toLocaleDateString('en-US', {
@@ -151,7 +153,7 @@ function subscriptionExpiredTemplate({
   planName = 'Paid Plan',
   expiryDate = new Date(),
   manageSubscriptionLink = `${process.env.FRONTEND_URL}`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) =>
     new Date(d).toLocaleDateString('en-US', {
@@ -209,7 +211,7 @@ function subscriptionExpiringSoonTemplate({
   expiryDate,
   daysRemaining = 30,
   manageSubscriptionLink = `${process.env.FRONTEND_URL}`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) =>
     new Date(d).toLocaleDateString('en-US', {
@@ -274,7 +276,7 @@ function subscriptionConfirmationTemplate({
   purchaseDate,
   renewalDate,
   manageSubscriptionLink,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) => {
     if (!d) return '-';

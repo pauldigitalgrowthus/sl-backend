@@ -21,7 +21,7 @@ function subscriptionCancelledTemplateUSer({
   planName = 'Paid Plan',
   cancellationEffectiveDate = new Date(),
   manageSubscriptionLink = `${process.env.FRONTEND_URL}/subscription`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
 
   const formatDate = (d) =>

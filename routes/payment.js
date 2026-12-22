@@ -1114,6 +1114,8 @@ router.get('/verify-session/:sessionId', auth, async (req, res) => {
         currency
       });
 
+      await submitCheckoutNewsletterOptIn(session, mysqlConnection, resolvedMetadata);
+
       console.log('✅ Subscription activated for user:', userId);
     } catch (err) {
       console.error('❌ Error activating subscription:', err.message);
@@ -2431,63 +2433,7 @@ router.post("/webhook", express.raw({ type: "application/json" }), async (req, r
         // ============================================
         // 📧 ACTIVECAMPAIGN FORM 4 (CHECKOUT OPT-IN)
         // ============================================
-        if (metadata.marketing_opt_in === "true") {
-          try {
-            let customerEmail =
-              session.customer_details?.email || session.customer_email || "";
-            let firstName = "";
-            let lastName = "";
-
-            if (metadata.user_id) {
-              const [[optInUser]] = await mysql.execute(
-                "SELECT email, first_name, last_name FROM users WHERE id = ? LIMIT 1",
-                [Number(metadata.user_id)]
-              );
-              if (optInUser) {
-                customerEmail = customerEmail || optInUser.email || "";
-                firstName = optInUser.first_name || "";
-                lastName = optInUser.last_name || "";
-              }
-            }
-
-            if (customerEmail) {
-              const formBody = new URLSearchParams({
-                u: "4",
-                f: "4",
-                s: "",
-                c: "0",
-                m: "0",
-                act: "sub",
-                v: "2",
-                email: customerEmail,
-              });
-              if (firstName) formBody.append("firstname", firstName);
-              if (lastName) formBody.append("lastname", lastName);
-
-              const acRes = await fetch(
-                "https://simplyliturgical.activehosted.com/proc.php",
-                {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/x-www-form-urlencoded",
-                  },
-                  body: formBody.toString(),
-                }
-              );
-              console.log(
-                "📧 ActiveCampaign Form 4 opt-in submitted:",
-                customerEmail,
-                "status:",
-                acRes.status
-              );
-            }
-          } catch (acError) {
-            console.error(
-              "⚠️ ActiveCampaign Form 4 opt-in failed (non-blocking):",
-              acError.message
-            );
-          }
-        }
+        await submitCheckoutNewsletterOptIn(session, mysql, metadata);
 
         break;
       }
@@ -2577,7 +2523,7 @@ async function runPostActivationSideEffects({
     );
 
     const [[plan]] = await mysqlConnection.execute(
-      `SELECT name, slug FROM plans WHERE id = ?`,
+      `SELECT id, name, slug, ac_tag_id FROM plans WHERE id = ?`,
       [planId]
     );
 
@@ -2627,6 +2573,8 @@ async function runPostActivationSideEffects({
       );
 
       console.log('🔔 Email & notification sent (first-time)');
+
+      await syncSubscriptionTagsToActiveCampaign(mysqlConnection, userId, plan);
     }
 
     if (plan?.slug === 'diocesan-admin') {
@@ -2669,6 +2617,255 @@ async function downgradeIfNoActiveSubscription(mysqlConnection, userId) {
   if (!stillActive) {
     await deactivateSubUsersForParent(mysqlConnection, userId);
     await applyFreePlanPermissionsToUser(mysqlConnection, userId);
+  }
+}
+
+const processedOptInSessions = new Set();
+
+function getActiveCampaignHostedBaseUrl() {
+  const apiUrl = (process.env.ACTIVE_CAMPAIGN_URL || '').trim().replace(/\/+$/, '');
+  if (apiUrl && apiUrl.includes('.api-us1.com')) {
+    return apiUrl.replace('.api-us1.com', '.activehosted.com');
+  }
+  return 'https://simplyliturgical.activehosted.com';
+}
+
+async function submitCheckoutNewsletterOptIn(session, mysqlConnection, metadata = {}) {
+  try {
+    if (metadata?.marketing_opt_in !== 'true') return;
+    if (session?.id && processedOptInSessions.has(session.id)) return;
+    if (session?.id) processedOptInSessions.add(session.id);
+
+    let customerEmail =
+      session?.customer_details?.email || session?.customer_email || '';
+    let firstName = '';
+    let lastName = '';
+
+    if (metadata?.user_id) {
+      const [[optInUser]] = await mysqlConnection.execute(
+        'SELECT email, first_name, last_name FROM users WHERE id = ? LIMIT 1',
+        [Number(metadata.user_id)]
+      );
+      if (optInUser) {
+        customerEmail = customerEmail || optInUser.email || '';
+        firstName = optInUser.first_name || '';
+        lastName = optInUser.last_name || '';
+      }
+    }
+
+    if (!customerEmail) return;
+
+    const formBody = new URLSearchParams({
+      u: '4',
+      f: '4',
+      s: '',
+      c: '0',
+      m: '0',
+      act: 'sub',
+      v: '2',
+      email: customerEmail,
+      jsonp: 'true',
+    });
+    formBody.append('field[11][]', 'Yes');
+    if (firstName) formBody.append('firstname', firstName);
+    if (lastName) formBody.append('lastname', lastName);
+
+    const hostedBase = getActiveCampaignHostedBaseUrl();
+    const acRes = await fetch(`${hostedBase}/proc.php`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formBody.toString(),
+    });
+    console.log(
+      '📧 ActiveCampaign Form 4 opt-in submitted:',
+      customerEmail,
+      'host:',
+      hostedBase,
+      'status:',
+      acRes.status
+    );
+
+    // Fallback for sandbox AC where Form 4 hosted endpoint may not exist (400/404):
+    // apply List ID 7 + Consent/Source tags directly via AC API v3
+    if (!acRes.ok) {
+      const acUrl = (process.env.ACTIVE_CAMPAIGN_URL || '').trim().replace(/\/+$/, '');
+      const acKey = (process.env.ACTIVE_CAMPAIGN_API_KEY || '').trim();
+      if (acUrl && acKey) {
+        const syncRes = await fetch(`${acUrl}/api/3/contact/sync`, {
+          method: 'POST',
+          headers: { 'Api-Token': acKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contact: { email: customerEmail, firstName, lastName },
+          }),
+        });
+        const syncData = await syncRes.json().catch(() => ({}));
+        const contactId = syncData?.contact?.id;
+        if (contactId) {
+          await fetch(`${acUrl}/api/3/contactLists`, {
+            method: 'POST',
+            headers: { 'Api-Token': acKey, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contactList: { list: 7, contact: contactId, status: 1 },
+            }),
+          });
+
+          const optInTags = ['Source - Checkout Opt-in', 'Consent - Wording v1 (2026-11-30)'];
+          for (const tagName of optInTags) {
+            let tagId = null;
+            const tagRes = await fetch(`${acUrl}/api/3/tags`, {
+              method: 'POST',
+              headers: { 'Api-Token': acKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ tag: { tag: tagName, tagType: 'contact' } }),
+            });
+            const tagData = await tagRes.json().catch(() => ({}));
+            if (tagData?.tag?.id) {
+              tagId = tagData.tag.id;
+            } else {
+              const sRes = await fetch(
+                `${acUrl}/api/3/tags?search=${encodeURIComponent(tagName)}`,
+                { headers: { 'Api-Token': acKey } }
+              );
+              const sData = await sRes.json().catch(() => ({}));
+              tagId = (sData?.tags || []).find((t) => t.tag === tagName)?.id || null;
+            }
+            if (tagId) {
+              await fetch(`${acUrl}/api/3/contactTags`, {
+                method: 'POST',
+                headers: { 'Api-Token': acKey, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ contactTag: { contact: contactId, tag: tagId } }),
+              });
+            }
+          }
+          console.log('✅ ActiveCampaign API fallback opt-in (List 7 + tags) applied:', customerEmail);
+        }
+      }
+    }
+  } catch (acError) {
+    console.error(
+      '⚠️ ActiveCampaign Form 4 opt-in failed (non-blocking):',
+      acError.message
+    );
+  }
+}
+
+async function syncSubscriptionTagsToActiveCampaign(mysqlConnection, userId, plan) {
+  try {
+    const acUrl = (process.env.ACTIVE_CAMPAIGN_URL || '').trim().replace(/\/+$/, '');
+    const acKey = (process.env.ACTIVE_CAMPAIGN_API_KEY || '').trim();
+    if (!acUrl || !acKey) return;
+
+    const [[userRow]] = await mysqlConnection.execute(
+      'SELECT id, first_name, last_name, email, phone, badges FROM users WHERE id = ? LIMIT 1',
+      [userId]
+    );
+    if (!userRow?.email) return;
+
+    const syncRes = await fetch(`${acUrl}/api/3/contact/sync`, {
+      method: 'POST',
+      headers: {
+        'Api-Token': acKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        contact: {
+          email: userRow.email,
+          firstName: userRow.first_name || '',
+          lastName: userRow.last_name || '',
+          phone: userRow.phone || '',
+        },
+      }),
+    });
+    const syncData = await syncRes.json().catch(() => ({}));
+    const contactId = syncData?.contact?.id;
+    if (!contactId) return;
+
+    const applyTag = async (tagId) => {
+      if (!tagId) return;
+      await fetch(`${acUrl}/api/3/contactTags`, {
+        method: 'POST',
+        headers: {
+          'Api-Token': acKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contactTag: { contact: contactId, tag: tagId },
+        }),
+      });
+    };
+
+    // Apply Plan tag (e.g. "SL Music Subscription")
+    if (plan?.name) {
+      let planTagId = plan.ac_tag_id;
+      if (!planTagId) {
+        const tagRes = await fetch(`${acUrl}/api/3/tags`, {
+          method: 'POST',
+          headers: {
+            'Api-Token': acKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            tag: {
+              tag: plan.name,
+              tagType: 'contact',
+              description: `Plan: ${plan.name}`,
+            },
+          }),
+        });
+        const tagData = await tagRes.json().catch(() => ({}));
+        if (tagData?.tag?.id) {
+          planTagId = tagData.tag.id;
+        } else {
+          const searchRes = await fetch(
+            `${acUrl}/api/3/tags?search=${encodeURIComponent(plan.name)}`,
+            { headers: { 'Api-Token': acKey } }
+          );
+          const searchData = await searchRes.json().catch(() => ({}));
+          const found = (searchData?.tags || []).find(
+            (t) => t.tag?.toLowerCase() === plan.name.toLowerCase()
+          );
+          planTagId = found?.id || null;
+        }
+        if (planTagId && plan.id) {
+          await mysqlConnection.execute(
+            'UPDATE plans SET ac_tag_id = ? WHERE id = ?',
+            [planTagId, plan.id]
+          );
+        }
+      }
+      await applyTag(planTagId);
+    }
+
+    // Also sync non-internal role/badge tags if present
+    let badges = [];
+    try {
+      badges = userRow.badges ? JSON.parse(userRow.badges) : [];
+    } catch {
+      badges = [];
+    }
+    const syncableBadges = badges.filter((b) => b && !/manager|minister/i.test(b));
+    for (const badgeName of syncableBadges) {
+      const [roleRows] = await mysqlConnection.execute(
+        'SELECT id, ac_tag_id FROM role_permissions WHERE role_name = ? LIMIT 1',
+        [badgeName]
+      );
+      let roleTagId = roleRows[0]?.ac_tag_id || null;
+      if (!roleTagId) {
+        const searchRes = await fetch(
+          `${acUrl}/api/3/tags?search=${encodeURIComponent(badgeName)}`,
+          { headers: { 'Api-Token': acKey } }
+        );
+        const searchData = await searchRes.json().catch(() => ({}));
+        const found = (searchData?.tags || []).find(
+          (t) => t.tag?.toLowerCase() === badgeName.toLowerCase()
+        );
+        roleTagId = found?.id || null;
+      }
+      await applyTag(roleTagId);
+    }
+
+    console.log('✅ ActiveCampaign subscription & role tags synced for user:', userId);
+  } catch (err) {
+    console.warn('⚠️ ActiveCampaign tag sync failed (non-blocking):', err.message);
   }
 }
 
