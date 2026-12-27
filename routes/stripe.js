@@ -226,8 +226,12 @@ router.post('/create-checkout-session', [
     if (paymentCustomers.length > 0 && paymentCustomers[0].stripe_customer_id) {
       stripeCustomerId = paymentCustomers[0].stripe_customer_id;
       try {
-        await stripe.customers.retrieve(stripeCustomerId);
-        console.log('✅ Existing customer is valid:', stripeCustomerId);
+        const retrieved = await stripe.customers.retrieve(stripeCustomerId);
+        if (!retrieved || retrieved.deleted) {
+          stripeCustomerId = null;
+        } else {
+          console.log('✅ Existing customer is valid:', stripeCustomerId);
+        }
       } catch (error) {
         // Customer invalid, create new one
         stripeCustomerId = null;
@@ -241,7 +245,14 @@ router.post('/create-checkout-session', [
         [userId]
       );
       if (userSubscriptions.length > 0) {
-        stripeCustomerId = userSubscriptions[0].stripe_customer_id;
+        try {
+          const retrieved = await stripe.customers.retrieve(userSubscriptions[0].stripe_customer_id);
+          if (retrieved && !retrieved.deleted) {
+            stripeCustomerId = retrieved.id;
+          }
+        } catch (error) {
+          stripeCustomerId = null;
+        }
       }
     }
     

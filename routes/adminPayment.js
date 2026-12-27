@@ -3,6 +3,10 @@ const Stripe = require('stripe');
 const { auth } = require('../middleware/auth');
 const { successResponse, errorResponse } = require('../utils/response');
 const { getMySQLConnection } = require('../config/mysql');
+const {
+  applyFreePlanPermissionsToUser,
+  deactivateSubUsersForParent
+} = require('../utils/subscriptionLifecycle');
 
 const router = express.Router();
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
@@ -336,7 +340,7 @@ router.post('/subscriptions/:subscriptionId/cancel', [auth, isAdmin], async (req
       subscription.stripe_subscription_id
     );
 
-    // Update local record
+    // Update local records
     await mysqlConnection.execute(
       `UPDATE stripe_subscriptions 
        SET status = 'canceled', canceled_at = NOW(), ended_at = NOW(), updated_at = NOW()
@@ -344,11 +348,16 @@ router.post('/subscriptions/:subscriptionId/cancel', [auth, isAdmin], async (req
       [subscriptionId]
     );
 
-    // Update user status
     await mysqlConnection.execute(
-      `UPDATE users SET plan_status = 'cancelled' WHERE id = ?`,
-      [subscription.user_id]
+      `UPDATE subscriptions
+       SET status = 'canceled', cancel_at_period_end = 0, canceled_at = NOW(), updated_at = NOW()
+       WHERE user_id = ? AND payment_id = ? AND status = 'active'`,
+      [subscription.user_id, subscription.stripe_subscription_id]
     );
+
+    // Deactivate sub-users & downgrade user to Free plan permissions
+    await deactivateSubUsersForParent(mysqlConnection, subscription.user_id);
+    await applyFreePlanPermissionsToUser(mysqlConnection, subscription.user_id);
 
     successResponse(res, {
       subscription: canceledSubscription

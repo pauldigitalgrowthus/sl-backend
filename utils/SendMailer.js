@@ -1432,7 +1432,7 @@ God bless,
   } else {
     console.log('📧 Sending SELF-registered user email');
 
-    const subject = 'Welcome to Simply Liturgical — please confirm your email';
+    const subject = 'Welcome to Simply Liturgical';
     const html = `
       <div style="font-family: Arial, sans-serif; font-size:14px; line-height:1.6;">
         <p>Hi ${fullName},</p>

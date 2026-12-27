@@ -36,6 +36,8 @@ function subscriptionCreatedTemplate({
   const capitalize = (s = '') =>
     s.charAt(0).toUpperCase() + s.slice(1);
 
+  const supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org';
+
   const html = `
   <div style="font-family: Arial, Helvetica, sans-serif; font-size:14px; line-height:1.6; color:#222;">
     <p>Hi ${userName},</p>
@@ -47,7 +49,7 @@ function subscriptionCreatedTemplate({
       <li><strong>Plan:</strong> ${planName}</li>
       <li><strong>Amount:</strong> ${formatAmount(amount)}</li>
       <li><strong>Purchase date:</strong> ${formatDate(startDate)}</li>
-      <li><strong>Next renewal:</strong> ${formatDate(endDate)}</li>
+      <li><strong>Plan valid until:</strong> ${formatDate(endDate)}</li>
     </ul>
 
     <p>
@@ -56,7 +58,7 @@ function subscriptionCreatedTemplate({
     </p>
 
     <p>
-      If you need help, contact <a href="mailto:${process.env.SUPPORT_MAIL}">${process.env.SUPPORT_MAIL }</a>. We are so happy that you have joined us in the service of the Church.
+      If you need help, contact <a href="mailto:${supportEmail}">${supportEmail}</a>. We are so happy that you have joined us in the service of the Church.
     </p>
 
     <p>God bless,<br/>— Simply Liturgical Team</p>
@@ -72,12 +74,12 @@ Order details:
 - Plan: ${planName}
 - Amount: ${formatAmount(amount)} (${capitalize(paymentType)})
 - Purchase date: ${formatDate(startDate)}
-- Next renewal: ${formatDate(endDate)}
+- Plan valid until: ${formatDate(endDate)}
 
 Manage your subscription anytime here:
-${process.env.FRONTEND_URL || 'https://yourapp.com'}/manage-subscription
+${process.env.FRONTEND_URL || 'https://yourapp.com'}
 
-If you need help, contact ${process.env.SUPPORT_MAIL}. We are so happy that you have joined us in the service of the Church.
+If you need help, contact ${supportEmail}. We are so happy that you have joined us in the service of the Church.
 
 God bless,
 — Simply Liturgical Team
@@ -96,7 +98,7 @@ function subscriptionCancelledTemplate({
   cancellationEffectiveDate = new Date(),
   decisionNotes = 'No reason provided',
   manageSubscriptionLink = `${process.env.FRONTEND_URL}/subscription`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) =>
     new Date(d).toLocaleDateString('en-US', {
@@ -150,8 +152,8 @@ function subscriptionExpiredTemplate({
   firstName = 'User',
   planName = 'Paid Plan',
   expiryDate = new Date(),
-  manageSubscriptionLink = `${process.env.FRONTEND_URL}/manage-subscription`,
-  supportEmail = process.env.SUPPORT_MAIL
+  manageSubscriptionLink = `${process.env.FRONTEND_URL}`,
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) =>
     new Date(d).toLocaleDateString('en-US', {
@@ -198,6 +200,74 @@ God bless,
   return { subject, html, text };
 }
 
+/**
+ * Subscription expiring SOON reminder (used for both the
+ * "1 month left" and "1 week left" reminder emails — pass
+ * daysRemaining to control the copy/subject).
+ */
+function subscriptionExpiringSoonTemplate({
+  firstName = 'User',
+  planName = 'Paid Plan',
+  expiryDate,
+  daysRemaining = 30,
+  manageSubscriptionLink = `${process.env.FRONTEND_URL}`,
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
+}) {
+  const formatDate = (d) =>
+    new Date(d).toLocaleDateString('en-US', {
+      month: '2-digit',
+      day: '2-digit',
+      year: 'numeric',
+      timeZone: 'UTC'
+    });
+
+  const friendlyWindow =
+    daysRemaining >= 28 ? '1 month' :
+    daysRemaining >= 6 ? '1 week' :
+    `${daysRemaining} day${daysRemaining === 1 ? '' : 's'}`;
+
+  const subject = `Your subscription expires in ${friendlyWindow} — action may be needed`;
+
+  const html = `
+  <div style="font-family: Arial, Helvetica, sans-serif; font-size:14px; line-height:1.6; color:#222;">
+    <p>Hi ${firstName},</p>
+
+    <p>
+      This is a friendly reminder that your Simply Liturgical subscription
+      (<strong>${planName}</strong>) is set to expire in <strong>${friendlyWindow}</strong>,
+      on <strong>${formatDate(expiryDate)}</strong>.
+    </p>
+
+    <p>
+      To avoid losing access to your current plan's features, you can renew anytime here:<br/>
+      <a href="${manageSubscriptionLink}">${manageSubscriptionLink}</a>
+    </p>
+
+    <p>
+      If you have any questions or need help, contact <a href="mailto:${supportEmail}">${supportEmail}</a>.
+    </p>
+
+    <p>God bless,<br/>— Simply Liturgical Team</p>
+  </div>
+  `;
+
+  const text = `
+Hi ${firstName},
+
+This is a friendly reminder that your Simply Liturgical subscription (${planName}) is set to expire in ${friendlyWindow}, on ${formatDate(expiryDate)}.
+
+To avoid losing access to your current plan's features, you can renew anytime here:
+${manageSubscriptionLink}
+
+If you have any questions or need help, contact ${supportEmail}.
+
+God bless,
+— Simply Liturgical Team
+  `.trim();
+
+  return { subject, html, text };
+}
+
 function subscriptionConfirmationTemplate({
   firstName = 'User',
   planName = '-',
@@ -206,7 +276,7 @@ function subscriptionConfirmationTemplate({
   purchaseDate,
   renewalDate,
   manageSubscriptionLink,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
   const formatDate = (d) => {
     if (!d) return '-';
@@ -276,5 +346,6 @@ module.exports = {
   subscriptionCreatedTemplate,
   subscriptionCancelledTemplate,
   subscriptionExpiredTemplate,
+  subscriptionExpiringSoonTemplate,
   subscriptionConfirmationTemplate
 };

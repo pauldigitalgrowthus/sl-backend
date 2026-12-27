@@ -5,6 +5,14 @@ const { successResponse, errorResponse } = require('../utils/response');
 const { sendEmail } = require("../utils/SendMailer");
 const { createAndDeliverNotification } = require("../utils/notificationUtils");
 const { subscriptionCreatedTemplate, subscriptionCancelledTemplate, subscriptionExpiredTemplate } = require('../utils/subscriptionsEmailtemplate');
+const Stripe = require('stripe');
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
+const {
+  applyFreePlanPermissionsToUser,
+  deactivateSubUsersForParent,
+  getActiveCancellationState,
+  cancelUserSubscriptionAtPeriodEnd
+} = require('../utils/subscriptionLifecycle');
 
 
 const router = express.Router();
@@ -13,7 +21,7 @@ function subscriptionCancelledTemplateUSer({
   planName = 'Paid Plan',
   cancellationEffectiveDate = new Date(),
   manageSubscriptionLink = `${process.env.FRONTEND_URL}/subscription`,
-  supportEmail = process.env.SUPPORT_MAIL
+  supportEmail = process.env.SUPPORT_MAIL || 'info@slmusic.org'
 }) {
 
   const formatDate = (d) =>
@@ -33,7 +41,7 @@ function subscriptionCancelledTemplateUSer({
 
     <p>
       We’ve processed your request to cancel your Simply Liturgical subscription
-      (<strong>${planName}</strong>).
+      (<strong>${planName}</strong>). You will retain access to your plan features until the end of your current billing period.
     </p>
 
     <ul>
@@ -66,7 +74,7 @@ function subscriptionCancelledTemplateUSer({
   const text = `
 Hi ${firstName},
 
-We’ve processed your request to cancel your Simply Liturgical subscription (${planName}).
+We’ve processed your request to cancel your Simply Liturgical subscription (${planName}). You will retain access to your plan features until the end of your current billing period.
 
 - Cancellation effective date: ${formatDate(cancellationEffectiveDate)}
 - Manage or restart your plan anytime: ${manageSubscriptionLink}
@@ -78,71 +86,6 @@ God bless,
   `.trim();
 
   return { subject, html, text };
-}
-async function applyFreePlanPermissionsToUser(mysqlConnection, userId) {
-  console.log(`🔄 Applying FREE plan permissions to user ${userId}`);
-
-  /* ----------------------------------
-     1. Get FREE plan
-  ---------------------------------- */
-  const [[freePlan]] = await mysqlConnection.execute(
-    `SELECT id FROM plans WHERE slug = 'free-account' LIMIT 1`
-  );
-  if (!freePlan) throw new Error('Free plan not found');
-
-  /* ----------------------------------
-     2. Get FREE plan features
-  ---------------------------------- */
-  const [features] = await mysqlConnection.execute(
-    `SELECT
-        f.name,
-        f.category,
-        pt.name AS permission_type,
-        pf.custom_value
-     FROM plan_features pf
-     JOIN features f ON pf.feature_id = f.id
-     JOIN permission_types pt ON pf.permission_type_id = pt.id
-     WHERE pf.plan_id = ? AND f.is_active = TRUE`,
-    [freePlan.id]
-  );
-
-  /* ----------------------------------
-     3. Build permissions JSON
-  ---------------------------------- */
-  const permissions = {};
-
-  for (const f of features) {
-    if (!permissions[f.category]) {
-      permissions[f.category] = {};
-    }
-
-    if (f.permission_type === 'custom' && f.custom_value !== null) {
-      permissions[f.category][f.name] = {
-        type: 'custom',
-        limit: Number(f.custom_value),
-        used: 0
-      };
-    } else {
-      permissions[f.category][f.name] = f.permission_type;
-    }
-  }
-
-  /* ----------------------------------
-     4. Update user
-  ---------------------------------- */
-  await mysqlConnection.execute(
-    `UPDATE users
-     SET
-       plan_status = 'expired',
-       role = 'free_user',
-       plan_permissions = ?,
-       updated_at = NOW()
-     WHERE id = ?`,
-    [JSON.stringify(permissions), userId]
-  );
-
-  console.log('✅ Free plan permissions applied');
-  return permissions;
 }
 
 // @route   GET /api/subscriptions/plans
@@ -459,77 +402,94 @@ router.post('/subscribe', auth, async (req, res) => {
 });
 
 // @route   POST /api/subscriptions/cancel
-// @desc    Cancel subscription & apply FREE plan permissions
+// @desc    Schedule subscription cancellation at period end (retains access until end_date; syncs Stripe if applicable)
 // @access  Private
 router.post('/cancel', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const mysqlConnection = getMySQLConnection();
 
-    // ✅ Apply free plan + permissions immediately
-    const permissions =
-      await applyFreePlanPermissionsToUser(mysqlConnection, userId);
-
-    const [[user]] = await mysqlConnection.execute(
-      `SELECT first_name, email, current_plan_id 
-         FROM users WHERE id = ?`,
-      [userId]
-    );
-    const [[plan]] = await mysqlConnection.execute(`SELECT name FROM plans WHERE id = ?`, [user.current_plan_id]);
-
-    /* ========= EMAIL ========= */
-
-    const emailData = subscriptionCancelledTemplateUSer({
-      userName: user.first_name,
-      planName: plan ? plan.name : 'Paid Plan',
-      cancelledAt: new Date()
+    const result = await cancelUserSubscriptionAtPeriodEnd({
+      mysqlConnection,
+      userId,
+      stripe
     });
 
-    await sendEmail({
-      to: user.email,
-      subject: emailData.subject,
-      html: emailData.html,
-      text: emailData.text
-    });
-
-    /* =========================
-       2️⃣ SYSTEM NOTIFICATION (YOUR SYSTEM)
-    ========================= */
-    try {
-
-      console.log(`🔔 Creating cancel notification for user ${userId}`);
-      await createAndDeliverNotification(
-        {
-          title: 'Subscription Cancelled',
-          body: 'Your subscription has been cancelled. Free plan is now active.',
-          channel: 'inbox',
-          metadata: {
-            action: 'subscription_cancelled',
-            plan: 'free-account'
-          },
-          target: {
-            type: 'custom',
-            user_ids: [userId]
-          }
-        },
-        userId,
-        mysqlConnection
-      );
-
-      console.log('🔔 Cancel notification created');
-    } catch (notifErr) {
-      console.warn('⚠️ Notification failed (non-blocking):', notifErr.message);
+    if (result.notFound) {
+      return errorResponse(res, result.reason || 'No active subscription found', 404);
     }
 
+    const { user, planName, effectiveEndDate, canceledAt, alreadyCancelled } = result;
+
+    if (!alreadyCancelled) {
+      /* ========= EMAIL ========= */
+      try {
+        const emailData = subscriptionCancelledTemplateUSer({
+          firstName: user.first_name || 'User',
+          planName,
+          cancellationEffectiveDate: effectiveEndDate
+        });
+
+        await sendEmail({
+          to: user.email,
+          subject: emailData.subject,
+          html: emailData.html,
+          text: emailData.text
+        });
+      } catch (emailErr) {
+        console.warn('⚠️ Cancel confirmation email failed (non-blocking):', emailErr.message);
+      }
+
+      /* =========================
+         2️⃣ SYSTEM NOTIFICATION (YOUR SYSTEM)
+      ========================= */
+      try {
+        const formattedEndDate = new Date(effectiveEndDate).toLocaleDateString('en-US', {
+          month: '2-digit',
+          day: '2-digit',
+          year: 'numeric',
+          timeZone: 'UTC'
+        });
+
+        console.log(`🔔 Creating cancel notification for user ${userId}`);
+        await createAndDeliverNotification(
+          {
+            title: 'Subscription Cancellation Scheduled',
+            body: `Your subscription (${planName}) has been cancelled. You will retain full access until ${formattedEndDate}.`,
+            channel: 'inbox',
+            metadata: {
+              action: 'subscription_cancelled',
+              effective_end_date: effectiveEndDate,
+              cancel_at_period_end: true
+            },
+            target: {
+              type: 'custom',
+              user_ids: [userId]
+            }
+          },
+          userId,
+          mysqlConnection
+        );
+
+        console.log('🔔 Cancel notification created');
+      } catch (notifErr) {
+        console.warn('⚠️ Notification failed (non-blocking):', notifErr.message);
+      }
+    }
 
     return successResponse(
       res,
       {
         userId,
-        plan: 'free-account',
-        plan_permissions: permissions
+        plan_status: 'active',
+        cancel_at_period_end: true,
+        canceled_at: canceledAt,
+        effective_end_date: effectiveEndDate,
+        alreadyCancelled
       },
-      'Subscription cancelled. Free plan permissions applied.'
+      alreadyCancelled
+        ? 'Your subscription is already scheduled for cancellation at the end of the current period.'
+        : 'Subscription cancelled. You will continue to have access until the end of your current billing period.'
     );
 
   } catch (error) {
@@ -539,7 +499,7 @@ router.post('/cancel', auth, async (req, res) => {
 });
 
 // @route   POST /api/subscriptions/admin/cancel/:userId
-// @desc    Cancel a specific user's active subscription (Admin Only)
+// @desc    Cancel a specific user's active subscription immediately (Admin Only)
 // @access  Private (SL Team)
 router.post(
   '/admin/cancel/:userId',
@@ -554,7 +514,7 @@ router.post(
          1️⃣ Get active subscription
       ----------------------------------------- */
       const [[activeSub]] = await mysqlConnection.execute(
-        `SELECT id, plan_id 
+        `SELECT id, plan_id, payment_id 
          FROM subscriptions 
          WHERE user_id = ? 
          AND status = 'active'
@@ -565,6 +525,37 @@ router.post(
 
       if (!activeSub) {
         return errorResponse(res, 'No active subscription found', 400);
+      }
+
+      /* -----------------------------------------
+         1b️⃣ Cancel in Stripe if recurring sub exists
+      ----------------------------------------- */
+      const [[stripeSub]] = await mysqlConnection.execute(
+        `SELECT id, stripe_subscription_id
+         FROM stripe_subscriptions
+         WHERE user_id = ? AND status IN ('active', 'trialing')
+         ORDER BY id DESC LIMIT 1`,
+        [userId]
+      );
+
+      const stripeSubId =
+        stripeSub?.stripe_subscription_id ||
+        (activeSub.payment_id && String(activeSub.payment_id).startsWith('sub_')
+          ? activeSub.payment_id
+          : null);
+
+      if (stripeSubId && stripe) {
+        try {
+          await stripe.subscriptions.cancel(stripeSubId);
+        } catch (stripeErr) {
+          console.warn(`⚠️ Admin Stripe cancel warning for ${stripeSubId}:`, stripeErr.message);
+        }
+        await mysqlConnection.execute(
+          `UPDATE stripe_subscriptions
+           SET status = 'canceled', canceled_at = NOW(), ended_at = NOW(), updated_at = NOW()
+           WHERE stripe_subscription_id = ?`,
+          [stripeSubId]
+        );
       }
 
       /* -----------------------------------------
@@ -582,8 +573,9 @@ router.post(
       );
 
       /* -----------------------------------------
-         3️⃣ Apply free plan permissions
+         3️⃣ Deactivate sub-users & apply free plan permissions
       ----------------------------------------- */
+      await deactivateSubUsersForParent(mysqlConnection, userId);
       const permissions =
         await applyFreePlanPermissionsToUser(mysqlConnection, userId);
 
@@ -601,9 +593,9 @@ router.post(
       );
 
       const emailData = subscriptionCancelledTemplate({
-        userName: user.first_name,
+        firstName: user.first_name,
         planName: plan ? plan.name : 'Paid Plan',
-        cancelledAt: new Date()
+        cancellationEffectiveDate: new Date()
       });
 
       await sendEmail({
@@ -887,6 +879,8 @@ router.get('/my-subscription', auth, async (req, res) => {
       featureUsage = usage;
     }
 
+    const cancelState = await getActiveCancellationState(mysqlConnection, userId);
+
     const response = {
       subscription: user.current_plan_id ? {
         planId: user.current_plan_id,
@@ -898,6 +892,8 @@ router.get('/my-subscription', auth, async (req, res) => {
         startDate: user.plan_start_date,
         endDate: user.plan_end_date,
         status: user.plan_status,
+        cancelAtPeriodEnd: cancelState.cancelAtPeriodEnd,
+        canceledAt: cancelState.canceledAt,
         isExpired,
         hasUpgraded: user.has_upgraded
       } : null,
@@ -1029,11 +1025,11 @@ router.get('/get', auth, async (req, res) => {
 
       console.log(`⏳ Expiring ${expiredSubIds.length} subscriptions for ${affectedUserIds.length} users`);
 
-      // Step 2: Expire those specific subscription rows
+      // Step 2: Expire (or finalize cancellation on) those specific subscription rows
       await mysqlConnection.execute(
         `
         UPDATE subscriptions
-        SET status = 'expired',
+        SET status = CASE WHEN cancel_at_period_end = 1 THEN 'canceled' ELSE 'expired' END,
             updated_at = NOW()
         WHERE id IN (${expiredSubIds.map(() => '?').join(',')})
         `,
@@ -2598,5 +2594,141 @@ router.get("/export", async (req, res) => {
     return errorResponse(res, "Failed to export subscriptions", 500);
   }
 });
+
+// @route   POST /api/subscriptions/admin/run-expiry-check
+// @desc    Manually trigger the same job the daily cron runs
+//          (30-day reminder, 7-day reminder, expire + downgrade
+//          to free). Useful for testing without waiting for
+//          the scheduled 11:30 AM run.
+// @access  Private (SL Team)
+router.post('/admin/run-expiry-check', auth, requireAnyRole(['sl_team']), async (req, res) => {
+    try {
+        const { runSubscriptionExpiryJob } = require('../utils/subscriptionCronJobs');
+        const results = await runSubscriptionExpiryJob();
+        return successResponse(res, results, 'Subscription expiry check completed');
+    } catch (error) {
+        console.error('❌ Manual expiry check error:', error);
+        return errorResponse(res, 'Failed to run subscription expiry check', 500);
+    }
+});
+
+// @route   GET /api/subscriptions/admin/expiry-reminder-logs
+// @desc    History of every expiry-related email sent by the
+//          cron job — who got which reminder (30_day / 7_day /
+//          expired) and when, with pagination + search + filters.
+// @access  Private (SL Team)
+// @query   search (email/plan name), reminder_type, status,
+//          user_id, start_date, end_date, page, limit,
+//          all=true -> skip pagination (capped at 5000 rows)
+router.get('/admin/expiry-reminder-logs', auth, requireAnyRole(['sl_team']), async (req, res) => {
+    try {
+        const mysqlConnection = getMySQLConnection();
+        const {
+            search,
+            reminder_type,
+            status,
+            user_id,
+            start_date,
+            end_date,
+            page = 1,
+            limit = 20,
+            all
+        } = req.query;
+
+        const conditions = ['1 = 1'];
+        const params = [];
+
+        if (search) {
+            conditions.push('(r.email LIKE ? OR r.plan_name LIKE ? OR u.first_name LIKE ? OR u.last_name LIKE ?)');
+            const like = `%${search}%`;
+            params.push(like, like, like, like);
+        }
+        if (reminder_type) {
+            conditions.push('r.reminder_type = ?');
+            params.push(reminder_type);
+        }
+        if (status) {
+            conditions.push('r.status = ?');
+            params.push(status);
+        }
+        if (user_id) {
+            conditions.push('r.user_id = ?');
+            params.push(user_id);
+        }
+        if (start_date) {
+            conditions.push('r.sent_at >= ?');
+            params.push(`${start_date} 00:00:00`);
+        }
+        if (end_date) {
+            conditions.push('r.sent_at <= ?');
+            params.push(`${end_date} 23:59:59`);
+        }
+
+        const whereClause = `WHERE ${conditions.join(' AND ')}`;
+        const fetchAll = String(all).toLowerCase() === 'true';
+
+        const baseSelect = `
+            SELECT
+                r.id, r.subscription_id, r.user_id, r.email, r.plan_name,
+                r.reminder_type, r.status, r.error_message, r.sent_at,
+                u.first_name, u.last_name
+            FROM subscription_expiry_reminders r
+            LEFT JOIN users u ON r.user_id = u.id
+            ${whereClause}
+            ORDER BY r.sent_at DESC
+        `;
+
+        let logs;
+        let pagination = null;
+
+        if (fetchAll) {
+            [logs] = await mysqlConnection.execute(`${baseSelect} LIMIT 5000`, params);
+        } else {
+            const parsedLimit = Math.min(parseInt(limit) || 20, 100);
+            const parsedPage = Math.max(parseInt(page) || 1, 1);
+            const offset = (parsedPage - 1) * parsedLimit;
+
+            [logs] = await mysqlConnection.execute(
+                `${baseSelect} LIMIT ${parsedLimit} OFFSET ${offset}`,
+                params
+            );
+
+            const [[{ total }]] = await mysqlConnection.execute(
+                `SELECT COUNT(*) AS total
+                 FROM subscription_expiry_reminders r
+                 LEFT JOIN users u ON r.user_id = u.id
+                 ${whereClause}`,
+                params
+            );
+
+            pagination = {
+                page: parsedPage,
+                limit: parsedLimit,
+                total,
+                total_pages: Math.max(Math.ceil(total / parsedLimit), 1)
+            };
+        }
+
+        return successResponse(
+            res,
+            { logs, pagination },
+            'Expiry reminder email history fetched successfully'
+        );
+    } catch (error) {
+        console.error('❌ Get expiry reminder logs error:', error);
+        return errorResponse(res, 'Failed to fetch expiry reminder logs', 500);
+    }
+});
+
+/* ============================================================
+   Shared helper exported for reuse by the subscription cron
+   job (utils/subscriptionCronJobs.js) — same free-plan downgrade
+   logic used by the self-expire / admin-expire routes above, so
+   the cron job never has to duplicate it.
+   Express routers are functions, so attaching a property on
+   `router` is safe — require("./subscriptions") still works as
+   a router in server.js exactly as before.
+============================================================ */
+router.applyFreePlanPermissionsToUser = applyFreePlanPermissionsToUser;
 
 module.exports = router;
