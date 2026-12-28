@@ -2445,7 +2445,9 @@ router.post("/create-ach-checkout-session", auth, async (req, res) => {
           verification_method: "instant"
         }
       },
-      success_url: `${successUrl}?session_id={CHECKOUT_SESSION_ID}`,
+      success_url: successUrl.includes("session_id=")
+        ? successUrl
+        : `${successUrl}${successUrl.includes("?") ? "&" : "?"}session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: cancelUrl,
       metadata: {
         user_id: userId.toString(),
@@ -2704,7 +2706,9 @@ router.post("/create-card-checkout-session", auth, async (req, res) => {
       // ✅ COUPON APPLY HERE
       discounts: stripeCouponId ? [{ coupon: stripeCouponId }] : [],
 
-      success_url: `${successUrl}?session_id={CHECKOUT_SESSION_ID}`,
+      success_url: successUrl.includes("session_id=")
+        ? successUrl
+        : `${successUrl}${successUrl.includes("?") ? "&" : "?"}session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: cancelUrl,
 
       metadata: {

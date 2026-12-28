@@ -77,11 +77,11 @@ jobs:
     steps:
       - name: 🚀 Deploy Backend with Isolated Environment Secrets
         env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           S_PORT: ${{ secrets.PORT }}
           S_NODE_ENV: ${{ secrets.NODE_ENV }}
           S_JWT_SECRET: ${{ secrets.JWT_SECRET }}
@@ -185,21 +185,20 @@ jobs:
           printf '%s\n' "$EC2_SSH_KEY" > /tmp/ec2.pem
           chmod 600 /tmp/ec2.pem
 
-          printf '%s' "$GHCR_TOKEN" | ssh -i /tmp/ec2.pem -o StrictHostKeyChecking=no "${EC2_USER}@${EC2_HOST}" \
-            "docker login ghcr.io -u '${GHCR_USER}' --password-stdin"
-
           ssh -i /tmp/ec2.pem -o StrictHostKeyChecking=no "${EC2_USER}@${EC2_HOST}" \
-            "cat > /tmp/${CONTAINER}.env && \
-             docker network create ${NETWORK} 2>/dev/null || true && \
-             docker pull ${IMAGE} && \
-             (docker rm -f ${CONTAINER} 2>/dev/null || true) && \
+            "set -e
+             cat > /tmp/${CONTAINER}.env
+             echo '${GHCR_TOKEN}' | docker login ghcr.io -u '${GHCR_ACTOR}' --password-stdin
+             docker network create ${NETWORK} 2>/dev/null || true
+             docker pull ${IMAGE}
+             docker rm -f ${CONTAINER} 2>/dev/null || true
              docker run -d --name ${CONTAINER} --restart always \
                --network ${NETWORK} \
                -p 127.0.0.1:${HOST_PORT}:5000 \
                -v ${VOLUME}:/app/thumbnails \
                --env-file /tmp/${CONTAINER}.env \
-               ${IMAGE} && \
-             rm -f /tmp/${CONTAINER}.env && \
+               ${IMAGE}
+             rm -f /tmp/${CONTAINER}.env
              docker image prune -f >/dev/null" < /tmp/deploy.env
 
           rm -f /tmp/deploy.env /tmp/ec2.pem
