@@ -220,7 +220,14 @@ router.post("/", auth, EducatorApplicationsFilesUpload.fields([
    @desc    Get all educator applications
    @access  Private (Admin / Superadmin)
 ============================================================ */
-router.get("/", auth, async (req, res) => {
+const optionalPublicApprovedAuth = (req, res, next) => {
+    if (req.query?.status === "approved") {
+        return next();
+    }
+    return auth(req, res, next);
+};
+
+router.get("/", optionalPublicApprovedAuth, async (req, res) => {
     try {
         // if (!["admin", "superadmin"].includes(req.user.user_type)
         // ) {
