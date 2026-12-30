@@ -12,6 +12,18 @@ const s3Client = new S3Client({
   }
 });
 
+// Helper function to sanitize filenames while preserving sharps (# -> -sharp) and transliterating Unicode accents
+const sanitizeS3FileName = (originalName = "") => {
+  return String(originalName)
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/#/g, "-sharp")
+    .replace(/\s+/g, "-")
+    .replace(/[^a-zA-Z0-9._-]/g, "");
+};
+
 // S3 Bucket Configuration
 const BUCKET_NAME = process.env.S3_BUCKET_NAME || 'sl-music-publication';
 const BUCKET_REGION = process.env.AWS_REGION || 'us-east-2';
@@ -282,9 +294,7 @@ const EducatorApplicationsFilesUpload = multer({
         const extension =
           path.extname(file.originalname) || "";
 
-        const cleanFileName = file.originalname
-          .replace(/\s+/g, "-")
-          .replace(/[^a-zA-Z0-9.-]/g, "");
+        const cleanFileName = sanitizeS3FileName(file.originalname);
 
         let filePath = "";
 
@@ -408,9 +418,7 @@ const CourseResourcesUpload = multer({
         const extension =
           path.extname(file.originalname) || "";
 
-        const cleanFileName = file.originalname
-          .replace(/\s+/g, "-")
-          .replace(/[^a-zA-Z0-9.-]/g, "");
+        const cleanFileName = sanitizeS3FileName(file.originalname);
 
         let filePath = "";
 
@@ -1051,9 +1059,7 @@ const courseThumbnailUpload = multer({
       try {
         const timestamp = Date.now();
 
-        const cleanFileName = file.originalname
-          .replace(/\s+/g, "-")
-          .replace(/[^a-zA-Z0-9.-]/g, "");
+        const cleanFileName = sanitizeS3FileName(file.originalname);
 
         const filePath = req.user
           ? `sl-music-backend/course-thumbnails/${req.user.id}/${timestamp}-${cleanFileName}`
