@@ -1140,6 +1140,7 @@ router.get('/', async (req, res) => {
       composer,
       vocal_parts,
       instrumentation,
+      language,
       feast,
       collection_id, 
       collection_name
@@ -1295,6 +1296,18 @@ router.get('/', async (req, res) => {
       const conditions = instruments.map(() => `mp.instrumentation LIKE ?`);
       where += ` AND (${conditions.join(' OR ')})`;
       instruments.forEach(i => params.push(`%"${i}"%`));
+    }
+
+    // =============================
+    // LANGUAGE
+    // =============================
+    if (language) {
+      const langs = language.split(',').map((l) => l.trim()).filter(Boolean);
+      if (langs.length > 0) {
+        const conditions = langs.map(() => `mp.language LIKE ?`);
+        where += ` AND (${conditions.join(' OR ')})`;
+        langs.forEach((l) => params.push(`%"${l}"%`));
+      }
     }
 
     // =============================

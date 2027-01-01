@@ -277,6 +277,7 @@ router.get('/my-profile', auth, async (req, res) => {
         artwork_file_url,
         artwork_file_size,
         status,
+        toggle,
         published_at,
         created_at
        FROM music_publications 
@@ -363,6 +364,9 @@ router.get('/my-profile', auth, async (req, res) => {
     // Calculate statistics
     const totalPublications = publications.length;
     const publishedCount = publications.filter(pub => pub.status === 'published').length;
+    const activePublishedCount = publications.filter(
+      pub => pub.status === 'published' && (pub.toggle === 'active' || pub.toggle === null || pub.toggle === undefined)
+    ).length;
     const draftCount = publications.filter(pub => pub.status === 'draft').length;
     const submittedCount = publications.filter(pub => pub.status === 'submitted').length;
     const approvalRate = totalPublications > 0 ? Math.round((publishedCount / totalPublications) * 100) : 0;
@@ -497,6 +501,7 @@ router.get('/my-profile', auth, async (req, res) => {
       statistics: {
         totalPublications,
         publishedCount,
+        activePublishedCount,
         draftCount,
         submittedCount,
         approvalRate

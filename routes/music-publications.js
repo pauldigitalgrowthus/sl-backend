@@ -11,7 +11,7 @@ const path = require("path");
 const fs = require("fs");
 const https = require("https");
 const http = require("http");
-const { PutObjectCommand } = require("@aws-sdk/client-s3");
+const { PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { s3: s3Client, BUCKET_NAME } = require("../config/s3");
 const { logReviewBoardStipend } = require("../utils/royaltyEngine");
 const {
@@ -7652,8 +7652,8 @@ router.post(
       }
 
       for (const file of req.files) {
-        const safeOriginalName = sanitizeFileName(file.originalname);
-        const baseName = path.parse(safeOriginalName).name;
+        const safeOriginalName = sanitizeFileName(file.originalname) || `file_${Date.now()}.pdf`;
+        const baseName = path.parse(safeOriginalName).name || `file_${Date.now()}`;
 
         const fileData = {
           fileUrl: file.location,
@@ -7675,7 +7675,15 @@ router.post(
               `temp_${Date.now()}_${safeOriginalName}`,
             );
 
-            await downloadFileFromUrl(file.location, tempPdfPath);
+            if (file.key) {
+              await downloadFileFromS3(
+                file.bucket || BUCKET_NAME,
+                file.key,
+                tempPdfPath,
+              );
+            } else {
+              await downloadFileFromUrl(file.location, tempPdfPath);
+            }
 
             const pngPages = await pdfToPng(tempPdfPath, {
               viewportScale: 3.0,
@@ -7786,6 +7794,29 @@ router.post(
   },
 );
 
+// Helper function to download file directly from S3 using SDK credentials
+async function downloadFileFromS3(bucket, key, filePath) {
+  const command = new GetObjectCommand({ Bucket: bucket, Key: key });
+  const response = await s3Client.send(command);
+
+  return new Promise((resolve, reject) => {
+    const file = fs.createWriteStream(filePath);
+    response.Body.pipe(file);
+    file.on("finish", () => {
+      file.close();
+      resolve();
+    });
+    response.Body.on("error", (err) => {
+      fs.unlink(filePath, () => {});
+      reject(err);
+    });
+    file.on("error", (err) => {
+      fs.unlink(filePath, () => {});
+      reject(err);
+    });
+  });
+}
+
 // Helper function to download file from URL
 async function downloadFileFromUrl(url, filePath) {
   return new Promise((resolve, reject) => {
@@ -7794,6 +7825,11 @@ async function downloadFileFromUrl(url, filePath) {
 
     protocol
       .get(url, (response) => {
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          file.close();
+          fs.unlink(filePath, () => {});
+          return reject(new Error(`Failed to download PDF: HTTP ${response.statusCode}`));
+        }
         response.pipe(file);
         file.on("finish", () => {
           file.close();
@@ -7801,7 +7837,7 @@ async function downloadFileFromUrl(url, filePath) {
         });
       })
       .on("error", (err) => {
-        fs.unlink(filePath, () => { }); // Delete the file on error
+        fs.unlink(filePath, () => {}); // Delete the file on error
         reject(err);
       });
   });
@@ -7824,7 +7860,8 @@ async function uploadThumbnailToS3(localFilePath, fileName) {
     const result = await s3Client.send(command);
 
     // Construct the S3 URL
-    const s3Url = `https://${BUCKET_NAME}.s3.${process.env.AWS_REGION || "ap-south-1"}.amazonaws.com/sl-music-backend/thumbnails/${fileName}`;
+    const region = process.env.AWS_REGION || "us-east-2";
+    const s3Url = `https://${BUCKET_NAME}.s3.${region}.amazonaws.com/sl-music-backend/thumbnails/${fileName}`;
 
     console.log("Thumbnail uploaded to S3:", s3Url);
     return s3Url;
